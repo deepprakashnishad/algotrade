@@ -14,8 +14,8 @@ from datetime import date
 
 from ..clock import Clock, to_ist
 from ..config import LIVE_CONSENT_ENV, LIVE_CONSENT_VALUE
-from ..models import (BrokerPosition, Instrument, InstrumentType, OrderRequest, OrderStatus, OrderType,
-                      OrderUpdate)
+from ..models import (BrokerOrder, BrokerPosition, Instrument, InstrumentType, OrderRequest, OrderStatus, OrderType,
+                      OrderUpdate, Side)
 from .broker import BrokerError
 
 log = logging.getLogger("algotrade.kite")
@@ -97,23 +97,35 @@ class KiteBroker:
             transaction_type=req.side.value,
             quantity=req.quantity,
             product=k.PRODUCT_MIS,
-            order_type=k.ORDER_TYPE_LIMIT if req.order_type is OrderType.LIMIT else k.ORDER_TYPE_MARKET,
+            order_type=_kite_type(k, req.order_type),
             validity=k.VALIDITY_DAY,
             tag=req.tag or None,
         )
-        if req.order_type is OrderType.LIMIT:
+        if req.order_type in (OrderType.LIMIT, OrderType.SL):
             kwargs["price"] = req.price
         else:
             kwargs["market_protection"] = req.market_protection
+        if req.order_type is OrderType.SL:
+            kwargs["trigger_price"] = req.trigger_price
         try:
             return str(k.place_order(**kwargs))
         except Exception as exc:
             raise BrokerError(str(exc)) from exc
 
-    def modify_order(self, order_id: str, price: float) -> None:
+    def modify_order(self, order_id: str, price: float | None = None, trigger_price: float | None = None,
+                     quantity: int | None = None, order_type: OrderType | None = None) -> None:
         self._guard()
+        kwargs = {}
+        if price is not None:
+            kwargs["price"] = price
+        if trigger_price is not None:
+            kwargs["trigger_price"] = trigger_price
+        if quantity is not None:
+            kwargs["quantity"] = quantity
+        if order_type is not None:
+            kwargs["order_type"] = _kite_type(self.kite, order_type)
         try:
-            self.kite.modify_order(variety=self.kite.VARIETY_REGULAR, order_id=order_id, price=price)
+            self.kite.modify_order(variety=self.kite.VARIETY_REGULAR, order_id=order_id, **kwargs)
         except Exception as exc:
             raise BrokerError(str(exc)) from exc
 
@@ -170,6 +182,26 @@ class KiteBroker:
             raise BrokerError(str(exc)) from exc
         return {int(v["instrument_token"]): float(v["last_price"]) for v in data.values()}
 
+    def open_orders(self) -> list[BrokerOrder]:
+        try:
+            orders = self.kite.orders()
+        except Exception as exc:
+            raise BrokerError(str(exc)) from exc
+        out = []
+        for o in orders:
+            filled = int(o.get("filled_quantity") or 0)
+            st = map_status(o.get("status", ""), filled)
+            if st.terminal:
+                continue
+            ot = {"LIMIT": OrderType.LIMIT, "MARKET": OrderType.MARKET, "SL": OrderType.SL}.get(o.get("order_type"))
+            if ot is None:
+                continue
+            out.append(BrokerOrder(str(o["order_id"]), o["exchange"], o["tradingsymbol"],
+                                   Side(o["transaction_type"]), int(o["quantity"]), filled, ot,
+                                   float(o.get("price") or 0) or None, float(o.get("trigger_price") or 0) or None,
+                                   st, o.get("tag") or ""))
+        return out
+
     def today_entry_count(self, tag_prefix: str = "AT") -> int:
         """Entries we made today according to the broker (for restart reconciliation).
         Counts filled orders with our tag that opened exposure; approximated as
@@ -180,6 +212,11 @@ class KiteBroker:
             raise BrokerError(str(exc)) from exc
         done = [o for o in orders if (o.get("tag") or "").startswith(tag_prefix) and int(o.get("filled_quantity") or 0) > 0]
         return (len(done) + 1) // 2
+
+
+def _kite_type(k, ot: OrderType) -> str:
+    return {OrderType.LIMIT: k.ORDER_TYPE_LIMIT, OrderType.MARKET: k.ORDER_TYPE_MARKET,
+            OrderType.SL: k.ORDER_TYPE_SL}[ot]
 
 
 def _guess_type(symbol: str, exchange: str) -> str:

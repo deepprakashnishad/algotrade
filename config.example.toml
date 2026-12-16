@@ -6,18 +6,25 @@ kite_api_key_env = "KITE_API_KEY"
 kite_access_token_file = "./data/access_token.txt"
 warmup_days = 5                # history preloaded for indicator warm-up
 candle_history = 500           # completed candles kept in memory per instrument/timeframe
+dashboard_port = 8765          # local dashboard at http://127.0.0.1:8765 (0 disables). Never exposed beyond localhost.
 
 [session]
-first_entry = "09:20"
+first_entry = "09:30"
 last_entry = "14:45"           # no new entries at or after this
 square_off = "15:10"           # must be >= 5 min before Zerodha's auto square-off (15:25 equity)
 square_off_confirm_timeout_s = 120
+# NSE trading holidays (YYYY-MM-DD). The app refuses to run on these and on weekends.
+# Copy them from NSE's official holiday circular every year (the 2027 list was not final
+# when this was written, so it is intentionally empty).
+holidays = []
 
 [risk]
-max_trades_per_day = 5
-max_daily_loss = 2000          # rupees, net of charges, realized + open MTM
-max_open_positions = 1
-cooldown_seconds = 300         # since the last entry or exit
+max_trades_per_day = 20        # across all stocks (each stock also has its own 10-trade test quota)
+max_daily_loss = 500           # rupees, net of charges, realized + open MTM. Persists across restarts.
+max_open_positions = 5
+cooldown_seconds = 60          # since the last entry or exit, across all stocks
+max_total_exposure = 50000     # rupees: sum of open position values incl. the new one
+max_aggregate_risk = 200       # rupees: sum of (entry - stop) x qty over open positions
 square_off_on_daily_loss = true
 max_order_value = 200000
 stale_tick_seconds = 10
@@ -30,28 +37,81 @@ exit_limit_buffer_ticks = 5
 exit_retry_s = 5
 exit_max_attempts = 5
 market_protection_pct = 2.0
+protective_stop = true         # every position gets a broker-side SL order (survives an app crash)
+protective_sl_limit_ticks = 20 # SL limit price this many ticks beyond the trigger
+protective_verify_s = 5        # broker must acknowledge the SL in time, else emergency exit + alert
+stop_trigger_grace_s = 3       # after the stop trades, give the SL this long before converting to a limit
 
 [paper]
 slippage_ticks = 1
 partial_fill_ratio = 1.0
 
-[[instruments]]
-symbol = "NSE:RELIANCE"
-timeframes = [1, 5, 15]
-quantity = 10                  # shares
+# Instruments used by strategies are added automatically from their watchlist
+# (2/5/15-minute candles). List others here only if another strategy needs them.
 
-[[instruments]]
-symbol = "NSE:NIFTY 50"
-timeframes = [1, 3, 5]
-quantity = 1                   # lots
-options_name = "NIFTY"         # enables OptionExecution on this underlying
-options_exchange = "NFO"
-strike_step = 50
+# ---------------------------------------------------------------------------
+# MTF_ADX_PULLBACK_V1 (BUY only, NSE equity MIS, 1 share per real test trade)
+# ---------------------------------------------------------------------------
+# Real (paper-mode) entries happen only for stocks with enabled = true. Every
+# other watchlist stock is still monitored and traded virtually by the shadow
+# variants. In live mode all stocks start disabled and must be enabled one by
+# one from the dashboard.
+[[strategies]]
+name = "mtf_adx_pullback"
+class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
 
-# Strategies are plain Python classes (see strategies/template.py). None ship with the app.
-# [[strategies]]
-# name = "my_strategy"
-# class = "strategies.template:TemplateStrategy"
-# symbols = ["NSE:NIFTY 50"]
-# windows = [["09:20", "11:30"], ["13:30", "14:45"]]
-# params = { }
+[strategies.params]
+first_entry = "09:30"
+last_entry = "14:45"
+adx_min_2m = 20.0
+proximity_max_atr = 0.5        # setup candle within 0.5 x ATR of SMA 20 ...
+strong_trend_adx_15m = 30.0    # ... unless 15m ADX > 30
+stop_buffer_ticks = 1
+max_entry_slippage_ticks = 10  # entry rejected if price is beyond the trigger by more than
+max_entry_slippage_r = 0.3     # min(10 ticks, 0.3 x initial risk)
+retest_expiry_s = 240          # CONFIRM_AND_RETEST limit order lifetime
+default_quantity = 1
+max_test_quantity = 1          # hard cap during testing; never raised automatically
+trade_limit = 10               # completed real trades per stock before REVIEW_PENDING
+approve_increment = 10
+virtual_slippage_ticks = 1     # shadow fills: on top of bid/ask
+shadow_enabled = true
+
+watchlist = [
+  { symbol = "NSE:RELIANCE", enabled = true },
+  { symbol = "NSE:HDFCBANK", enabled = true },
+  { symbol = "NSE:ICICIBANK", enabled = true },
+  { symbol = "NSE:SBIN" },
+  { symbol = "NSE:AXISBANK" },
+  { symbol = "NSE:INFY" },
+  { symbol = "NSE:TCS" },
+  { symbol = "NSE:HCLTECH" },
+  { symbol = "NSE:WIPRO" },
+  { symbol = "NSE:MARUTI" },
+  { symbol = "NSE:M&M" },
+  { symbol = "NSE:BAJAJ-AUTO" },
+  { symbol = "NSE:TATASTEEL" },
+  { symbol = "NSE:HINDALCO" },
+  { symbol = "NSE:JSWSTEEL" },
+  { symbol = "NSE:ONGC" },
+  { symbol = "NSE:NTPC" },
+  { symbol = "NSE:LT" },
+  { symbol = "NSE:BHARTIARTL" },
+  { symbol = "NSE:BEL" },
+]
+
+# [strategies.params.indicators]   # warm-up requirements (completed candles)
+# min_candles_2m = 250
+# min_candles_5m = 100
+# min_candles_15m = 60
+
+# [strategies.params.filters]      # thresholds for optional filters A-J (see docs/config.md)
+# j_max_charges_r = 0.5
+
+# Shadow variants: omit to use the defaults V0-V10, E1-E2, X1-X5 (docs/strategy.md).
+# [[strategies.params.shadow_variants]]
+# id = "V11"
+# description = "Baseline + A + H"
+# filters = ["A", "H"]
+# entry_mode = "LIVE_BREAK"        # LIVE_BREAK | CLOSE_CONFIRMATION | CONFIRM_AND_RETEST
+# exit_mode = "EXTEND_3R_5R"       # EXTEND_3R_5R | FIXED_3R | FIXED_4R | FIXED_5R | PROGRESSIVE | EXTEND_PROTECT_1R

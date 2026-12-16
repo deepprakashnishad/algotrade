@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from ..models import BrokerPosition, Instrument, OrderRequest, OrderUpdate
+from ..models import BrokerOrder, BrokerPosition, Instrument, OrderRequest, OrderType, OrderUpdate
 
 
 class BrokerError(RuntimeError):
@@ -16,7 +16,10 @@ class Broker(Protocol):
     def place_order(self, req: OrderRequest) -> str:
         """Returns the order id, or raises BrokerError."""
 
-    def modify_order(self, order_id: str, price: float) -> None: ...
+    def modify_order(self, order_id: str, price: float | None = None, trigger_price: float | None = None,
+                     quantity: int | None = None, order_type: OrderType | None = None) -> None:
+        """Modify a pending order. Changing an SL order to LIMIT/MARKET turns a
+        protective stop into an immediate exit without a second order."""
 
     def cancel_order(self, order_id: str) -> None: ...
 
@@ -30,3 +33,6 @@ class Broker(Protocol):
         """Net positions for the day, all products. The source of truth for square-off."""
 
     def ltp(self, instruments: list[Instrument]) -> dict[int, float]: ...
+
+    def open_orders(self) -> list[BrokerOrder]:
+        """All non-terminal orders for the day."""

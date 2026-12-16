@@ -69,10 +69,44 @@ class StrategyEngine:
             ctx.trigger_ns = tick.recv_mono_ns
             self._emit(s, self._call(s, s.on_tick, ctx, tick))
 
-    def notify_closed(self, strategy: str, token: int, net_pnl: float, reason: str) -> None:
-        s = next((x for x in self.strategies if x.name == strategy), None)
+    def notify_closed(self, strategy: str, token: int, net_pnl: float, reason: str, record=None) -> None:
+        s = self.get(strategy)
         if s:
-            self._call(s, s.on_position_closed, self._ctx[s.name], token, net_pnl, reason)
+            self._call(s, s.on_position_closed, self._ctx[s.name], token, net_pnl, reason, record)
+
+    def get(self, name: str) -> Strategy | None:
+        return next((x for x in self.strategies if x.name == name), None)
+
+    def on_batch_end(self) -> None:
+        for s in self.strategies:
+            if s.name not in self.disabled:
+                self._call(s, s.on_batch_end, self._ctx[s.name])
+
+    def on_data_gap(self, token: int, timeframe: int, missing: list) -> None:
+        for s in self.strategies:
+            if token in s.tokens and s.name not in self.disabled:
+                self._call(s, s.on_data_gap, self._ctx[s.name], token, timeframe, missing)
+
+    def on_backfill(self, token: int) -> None:
+        for s in self.strategies:
+            if token in s.tokens and s.name not in self.disabled:
+                self._call(s, s.on_backfill, self._ctx[s.name], token)
+
+    def command(self, strategy: str, command: str, args: dict):
+        s = self.get(strategy)
+        if s is None:
+            raise ValueError(f"unknown strategy {strategy}")
+        return s.on_command(self._ctx[s.name], command, args)  # errors go back to the caller
+
+    def snapshots(self) -> dict:
+        out = {}
+        for s in self.strategies:
+            try:
+                out[s.name] = s.snapshot(self._ctx[s.name])
+            except Exception as exc:
+                log.exception("snapshot of %s failed", s.name)
+                out[s.name] = {"error": repr(exc)}
+        return out
 
     def _emit(self, s: Strategy, out) -> None:
         if out is None:

@@ -27,6 +27,7 @@ class MarketDataStore:
         self.ticks: dict[int, Tick] = {}
         self._builders: dict[int, dict[int, CandleBuilder]] = {}
         self._candles: dict[tuple[int, int], deque[Candle]] = {}
+        self.out_of_order = 0
 
     # ---- registration -------------------------------------------------
     def add_instrument(self, inst: Instrument, timeframes: list[int] | tuple[int, ...] = ()) -> None:
@@ -56,8 +57,34 @@ class MarketDataStore:
             self._builders[token][timeframe].seed(dq[-1])
         return len(done)
 
+    def backfill(self, token: int, timeframe: int, candles: list[Candle], now: datetime) -> int:
+        """Insert completed candles that are missing (after a disconnect/gap).
+        Returns how many were added. Never touches the forming candle."""
+        dq = self._candles.get((token, timeframe))
+        if dq is None:
+            return 0
+        b = self._builders[token][timeframe]
+        have = {c.start for c in dq}
+        limit = b.forming.start if b.forming else None
+        add = [c for c in candles if c.end <= now and c.start not in have and (limit is None or c.start < limit)]
+        if not add:
+            return 0
+        for c in add:
+            c.complete = True
+        merged = sorted(list(dq) + add, key=lambda c: c.start)[-self.history:]
+        dq.clear()
+        dq.extend(merged)
+        if b.last_completed_start is None or merged[-1].start > b.last_completed_start:
+            b.seed(merged[-1])
+        return len(add)
+
     # ---- live updates ---------------------------------------------------
     def on_tick(self, tick: Tick) -> tuple[list[Candle], list[GapEvent]]:
+        last = self.ticks.get(tick.token)
+        if last is not None and tick.exchange_ts < last.exchange_ts:
+            # Out-of-order tick (older exchange time than one already processed): drop it.
+            self.out_of_order += 1
+            return [], []
         self.ticks[tick.token] = tick
         self.health.on_tick(tick.token, tick.recv_mono_ns)
         completed: list[Candle] = []

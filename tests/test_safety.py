@@ -112,7 +112,8 @@ def test_square_off_time_must_precede_broker_cutoff():
 def test_max_trades_per_day(h):
     for i in range(3):
         p = enter(h)
-        h.tick(RELIANCE, 2480)  # stop out
+        h.tick(RELIANCE, 2480)  # gaps through the protective SL's limit price
+        h.advance(4)  # after the trigger grace the SL is converted to a marketable limit
         assert p.state is PosState.CLOSED
         h.clock.advance(61)
     h.signal(RELIANCE.token, B, FixedStop(points=10))

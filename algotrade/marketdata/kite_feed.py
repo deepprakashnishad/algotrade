@@ -122,3 +122,37 @@ class HistoricalLoader:
         if timeframe == 2:
             candles = [c for c in resample(candles, 2) if c.complete]
         return candles
+
+
+class BackfillWorker:
+    """Fetches missed candles off the event loop (one request at a time, within
+    Kite's historical-data rate limit) and posts them back to the app."""
+
+    def __init__(self, loader: "HistoricalLoader", instruments: dict, clock: Clock, post):
+        import queue
+        import threading
+
+        self.loader, self.instruments, self.clock, self.post = loader, instruments, clock, post
+        self._q: queue.Queue = queue.Queue()
+        self._pending: set = set()
+        threading.Thread(target=self._run, name="backfill", daemon=True).start()
+
+    def __call__(self, token: int, tf: int, since, now) -> None:
+        if (token, tf) in self._pending or token not in self.instruments:
+            return
+        self._pending.add((token, tf))
+        self._q.put((token, tf, since))
+
+    def _run(self) -> None:
+        while True:
+            token, tf, since = self._q.get()
+            try:
+                now = self.clock.now()
+                candles = self.loader.load(self.instruments[token], tf, now, days=1 if since else 5)
+                if since is not None:
+                    candles = [c for c in candles if c.start > since]
+                self.post(token, tf, candles)
+            except Exception:
+                log.exception("backfill %s %sm failed", token, tf)
+            finally:
+                self._pending.discard((token, tf))

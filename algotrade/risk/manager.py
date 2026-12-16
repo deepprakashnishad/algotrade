@@ -24,7 +24,8 @@ from .store import DailyState, RiskStore
 log = logging.getLogger("algotrade.risk")
 
 # For each limit, which direction is "stricter".
-_STRICTER_MIN = ("max_trades_per_day", "max_daily_loss", "max_open_positions", "max_order_value")
+_STRICTER_MIN = ("max_trades_per_day", "max_daily_loss", "max_open_positions", "max_order_value",
+                 "max_total_exposure", "max_aggregate_risk")
 _STRICTER_MAX = ("cooldown_seconds",)
 
 
@@ -65,7 +66,8 @@ class RiskManager:
 
     # ---- checks -----------------------------------------------------------
     def check_entry(self, now: datetime, open_positions: int, pending_entries: int, averaging: bool,
-                    unrealized: float) -> str | None:
+                    unrealized: float, open_risk: float = 0.0, new_risk: float = 0.0,
+                    open_exposure: float = 0.0, new_exposure: float = 0.0) -> str | None:
         """Returns a rejection reason, or None if a new entry is allowed."""
         self.ensure_day()
         s, c, t = self.state, self.cfg, now.time()
@@ -83,6 +85,10 @@ class RiskManager:
             return f"max trades per day reached ({c.max_trades_per_day})"
         if open_positions >= c.max_open_positions:
             return f"max simultaneous positions reached ({c.max_open_positions})"
+        if open_exposure + new_exposure > c.max_total_exposure:
+            return f"max total exposure: {open_exposure + new_exposure:.0f} > {c.max_total_exposure:.0f}"
+        if open_risk + new_risk > c.max_aggregate_risk:
+            return f"max aggregate risk: {open_risk + new_risk:.0f} > {c.max_aggregate_risk:.0f}"
         if s.realized + unrealized <= -c.max_daily_loss:
             return f"daily loss limit reached ({s.realized + unrealized:.2f})"
         last = max(s.last_entry_ts or 0, s.last_exit_ts or 0)

@@ -81,6 +81,8 @@ class Tick:
     volume: int | None = None  # cumulative day volume (None for indices)
     bid: float | None = None
     ask: float | None = None
+    bid_qty: int | None = None  # quantity at best bid
+    ask_qty: int | None = None  # quantity at best ask
 
 
 @dataclass(slots=True)
@@ -125,6 +127,7 @@ class OrderStatus(str, enum.Enum):
 class OrderType(str, enum.Enum):
     MARKET = "MARKET"
     LIMIT = "LIMIT"
+    SL = "SL"  # stop-loss limit: becomes a LIMIT at ``price`` once ``trigger_price`` trades
 
 
 @dataclass
@@ -137,6 +140,7 @@ class OrderRequest:
     product: str = "MIS"
     tag: str = ""
     market_protection: float | None = None  # % ; required by Kite for MARKET orders
+    trigger_price: float | None = None  # SL orders only
 
 
 @dataclass
@@ -187,4 +191,21 @@ class TradeRecord:
     net_pnl: float
     exit_reason: str
     slippage: float = 0.0
-    meta: dict = field(default_factory=dict)
+    meta: dict = field(default_factory=dict)  # latencies, exit slippage, stop history...
+
+
+@dataclass
+class BrokerOrder:
+    """An order as the broker reports it (used at startup to find live protective stops)."""
+
+    order_id: str
+    exchange: str
+    tradingsymbol: str
+    side: Side
+    quantity: int
+    filled_qty: int
+    order_type: OrderType
+    price: float | None
+    trigger_price: float | None
+    status: OrderStatus
+    tag: str = ""

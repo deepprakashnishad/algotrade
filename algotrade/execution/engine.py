@@ -1,5 +1,6 @@
-"""Execution engine: turns Signals into orders, tracks real fills, manages
-stops/targets and exits, and books P&L net of charges.
+"""Execution engine: turns Signals into orders, tracks real fills, keeps a
+broker-side protective stop on every position, manages exits and books P&L net
+of charges.
 
 Design notes
 - Single-threaded: called from the app's event loop only, so no locks.
@@ -7,9 +8,16 @@ Design notes
   background writer by the risk store.
 - Fills are taken from broker order updates (cumulative filled qty / average
   price), never assumed. Partial fills become positions of the filled size.
-- Exits are marketable limit orders that are re-priced until filled, with
-  alerts if they keep failing. Positions are only "closed" when exit fills
-  account for every filled entry unit.
+- Protective stop: once an entry fills, an SL (stop-limit) order for the open
+  quantity rests at the broker, so the stop survives an app crash or a lost
+  connection. It must be acknowledged within ``protective_verify_s`` or the
+  position is exited and CRITICAL alerts go out.
+- There is never more than one exit-side order per position. Any exit (target,
+  strategy, square-off, kill switch) MODIFIES the resting SL into a marketable
+  limit instead of placing a second order, so a stop and an exit can never
+  both fill and flip the position.
+- No blind retries: a new exit order is only placed after the previous one is
+  confirmed terminal by the broker.
 """
 
 from __future__ import annotations
@@ -26,15 +34,16 @@ from ..clock import Clock
 from ..config import AppConfig, InstrumentConfig
 from ..latency import LatencyStats
 from ..marketdata.store import MarketDataStore
-from ..models import (BrokerPosition, Direction, Instrument, OrderRequest, OrderStatus, OrderType,
+from ..models import (BrokerOrder, BrokerPosition, Direction, Instrument, OrderRequest, OrderStatus, OrderType,
                       OrderUpdate, Side, Tick, TradeRecord)
 from ..risk.manager import RiskManager
 from ..strategy.base import PositionView, Signal
 from ..strategy.options import EquityExecution, NoContract, OptionChain, OptionExecution
-from ..strategy.stops import FixedStop, InvalidStop, PriceRef, StopTracker
+from ..strategy.stops import InvalidStop, PriceRef, StopTracker
 from .broker import Broker, BrokerError
 from .charges import round_trip_charges
-from .validation import OrderRateLimiter, OrderValidationError, marketable_limit, validate_order
+from .validation import (OrderRateLimiter, OrderValidationError, marketable_limit, round_to_tick,
+                         validate_order)
 
 log = logging.getLogger("algotrade.execution")
 
@@ -59,6 +68,12 @@ class TrackedOrder:
     avg: float = 0.0
     last_action_ns: int = 0
     message: str = ""
+    order_type: OrderType = OrderType.LIMIT
+    trigger: float | None = None
+    protective: bool = False  # resting SL order
+    converted: bool = False  # protective SL turned into a limit exit
+    acked: bool = False  # broker has reported on this order at least once
+    cancel_requested: bool = False
 
 
 @dataclass
@@ -86,6 +101,10 @@ class ManagedPosition:
     opened_at: datetime | None = None
     closed_at: datetime | None = None
     adopted: bool = False
+    stop_hit_ns: int = 0
+    exit_requested_ltp: float | None = None  # traded LTP when the exit decision was made
+    stop_history: list[tuple[str, float, float, str]] = field(default_factory=list)
+    latency: dict = field(default_factory=dict)
 
     @property
     def open_qty(self) -> int:
@@ -128,7 +147,7 @@ class ExecutionEngine:
         chain: OptionChain | None = None,
         instrument_cfg: dict[int, InstrumentConfig] | None = None,
         subscribe: Callable[[Instrument], None] | None = None,
-        on_closed: Callable[[ManagedPosition, float], None] | None = None,
+        on_closed: Callable[[ManagedPosition, TradeRecord], None] | None = None,
     ):
         self.cfg = cfg
         self.ex = cfg.execution
@@ -140,7 +159,7 @@ class ExecutionEngine:
         self.chain = chain
         self.instrument_cfg = instrument_cfg or {}
         self.subscribe = subscribe or (lambda inst: None)
-        self.on_closed = on_closed or (lambda pos, pnl: None)
+        self.on_closed = on_closed or (lambda pos, rec: None)
         self.latency = LatencyStats()
         self.limiter = OrderRateLimiter(self.ex.max_orders_per_second, self.ex.max_orders_per_minute,
                                         self.ex.max_orders_per_day)
@@ -160,8 +179,15 @@ class ExecutionEngine:
     def has_live_orders(self) -> bool:
         return any(not o.status.terminal for _, o in self._by_order.values())
 
+    def uncertain_orders(self) -> list[str]:
+        """Orders the broker has not acknowledged within ack_timeout_s."""
+        now = self.clock.monotonic_ns()
+        lim = self.ex.ack_timeout_s * 1e9
+        return [o.order_id for _, o in self._by_order.values()
+                if not o.acked and not o.status.terminal and now - o.sent_ns > lim]
+
     def unrealized(self) -> float:
-        """Mark-to-market of open quantity at LTP, minus estimated exit-side charges."""
+        """Mark-to-market of open quantity at LTP, minus estimated round-trip charges."""
         total = 0.0
         for p in self.active():
             q = p.open_qty
@@ -172,6 +198,16 @@ class ExecutionEngine:
                 total += gross - chg
         return total
 
+    def open_risk_and_exposure(self) -> tuple[float, float]:
+        risk = exposure = 0.0
+        for p in self.active():
+            qty = p.open_qty if p.entry_filled else p.requested_qty
+            px = p.entry_avg if p.entry_filled else p.signal_traded_price
+            exposure += qty * px
+            if p.tracker is not None and (p.tracker_ref is PriceRef.TRADED or p.traded.token == p.underlying.token):
+                risk += max(0.0, (px - p.tracker.stop) * p.side.sign) * qty
+        return risk, exposure
+
     # ExecutionPort for strategies --------------------------------------
     def views(self, strategy: str | None = None) -> list[PositionView]:
         out = []
@@ -179,13 +215,18 @@ class ExecutionEngine:
             if strategy is None or p.strategy == strategy:
                 out.append(PositionView(p.strategy, p.underlying.token, p.traded, p.direction, p.open_qty,
                                         p.entry_avg, p.tracker.stop if p.tracker else 0.0,
-                                        p.tracker.target if p.tracker else None))
+                                        p.tracker.target if p.tracker else None, p.state.value, p.pid,
+                                        p.entry_filled, p.opened_at))
         return out
 
-    def tighten_stop(self, strategy: str, underlying_token: int, level: float) -> bool:
+    def tighten_stop(self, strategy: str, underlying_token: int, level: float, reason: str = "STRATEGY") -> bool:
         for p in self.active():
             if p.strategy == strategy and p.underlying.token == underlying_token and p.tracker:
-                return p.tracker.tighten(level)
+                old = p.tracker.stop
+                if p.tracker.tighten(level):
+                    self._stop_moved(p, old, reason)
+                    return True
+                return False
         return False
 
     def exit_position(self, strategy: str, underlying_token: int, reason: str) -> bool:
@@ -199,12 +240,16 @@ class ExecutionEngine:
     # Entry path (latency-sensitive)
     # ======================================================================
     def on_signal(self, sig: Signal) -> ManagedPosition | None:
+        pos, _ = self.submit(sig)
+        return pos
+
+    def submit(self, sig: Signal) -> tuple[ManagedPosition | None, str]:
         try:
-            return self._enter(sig)
+            return self._enter(sig), ""
         except SignalRejected as exc:
             self.rejections.append((sig.key, str(exc)))
             log.info("signal %s rejected: %s", sig.key, exc)
-            return None
+            return None, str(exc)
 
     def _enter(self, sig: Signal) -> ManagedPosition:
         if sig.key in self._seen_signals:
@@ -220,22 +265,10 @@ class ExecutionEngine:
         u_ltp = self.store.ltp(sig.token)
         if u_ltp is None:
             raise SignalRejected("no price for signal instrument")
+        if self.uncertain_orders():
+            raise SignalRejected("uncertain broker order state")
 
         traded, side, qty = self._resolve(sig, underlying, icfg, u_ltp, now)
-
-        # ---- risk gate (includes no-averaging and data-health checks) ----
-        reason = self.risk.check_entry(
-            now=now,
-            open_positions=len(self.active()),
-            pending_entries=self.risk.pending_entries,
-            averaging=self._would_average(underlying, traded),
-            unrealized=self.unrealized(),
-        )
-        if reason:
-            raise SignalRejected(reason)
-        ok, why = self.store.health.entries_allowed([underlying.token], mono)
-        if not ok:
-            raise SignalRejected(why)
 
         t_ltp = self.store.ltp(traded.token)
         if t_ltp is None:
@@ -249,24 +282,49 @@ class ExecutionEngine:
         # ---- stop/target sanity, using signal-time prices ----
         ref = sig.stop.ref
         tracker = None
-        if ref is PriceRef.UNDERLYING:
-            try:
+        try:
+            if ref is PriceRef.UNDERLYING:
                 tracker = StopTracker(sig.stop, u_ltp, sig.direction.sign, sig.target)
-            except InvalidStop as exc:
-                raise SignalRejected(str(exc))
-        else:
-            try:  # validate now; rebuilt from the actual fill price later
-                StopTracker(sig.stop, t_ltp, side.sign, sig.target)
-            except InvalidStop as exc:
-                raise SignalRejected(str(exc))
+                per_unit_risk = tracker.initial_risk if traded.token == underlying.token else 0.0
+            else:  # validated now; rebuilt from the actual fill price later
+                per_unit_risk = StopTracker(sig.stop, t_ltp, side.sign, sig.target).initial_risk
+        except InvalidStop as exc:
+            raise SignalRejected(str(exc))
+
+        # ---- risk gate (includes no-averaging and data-health checks) ----
+        open_risk, open_exposure = self.open_risk_and_exposure()
+        reason = self.risk.check_entry(
+            now=now,
+            open_positions=len(self.active()),
+            pending_entries=self.risk.pending_entries,
+            averaging=self._would_average(underlying, traded),
+            unrealized=self.unrealized(),
+            open_risk=open_risk,
+            new_risk=per_unit_risk * qty,
+            open_exposure=open_exposure,
+            new_exposure=t_ltp * qty,
+        )
+        if reason:
+            raise SignalRejected(reason)
+        ok, why = self.store.health.entries_allowed([underlying.token], mono)
+        if not ok:
+            raise SignalRejected(why)
 
         # ---- build + validate the order ----
-        if self.ex.entry_order_type == "MARKET" and not traded.is_stock_option:
-            req = OrderRequest(traded, side, qty, OrderType.MARKET, None, "MIS", self._tag(sig.strategy),
-                               self.ex.market_protection_pct)
+        if sig.max_price is not None and (t_ltp - sig.max_price) * side.sign > 1e-9:
+            raise SignalRejected(f"price {t_ltp} already beyond max entry price {sig.max_price}")
+        tag = self._tag(sig.strategy)
+        if sig.limit_price is not None:
+            req = OrderRequest(traded, side, qty, OrderType.LIMIT,
+                               round_to_tick(sig.limit_price, traded.tick_size, side.opposite), "MIS", tag)
+        elif self.ex.entry_order_type == "MARKET" and not traded.is_stock_option and sig.max_price is None:
+            req = OrderRequest(traded, side, qty, OrderType.MARKET, None, "MIS", tag, self.ex.market_protection_pct)
         else:
             price = marketable_limit(t_ltp, side, traded.tick_size, self.ex.entry_limit_buffer_ticks)
-            req = OrderRequest(traded, side, qty, OrderType.LIMIT, price, "MIS", self._tag(sig.strategy))
+            if sig.max_price is not None:
+                cap = round_to_tick(sig.max_price, traded.tick_size, side.opposite)
+                price = min(price, cap) if side is Side.BUY else max(price, cap)
+            req = OrderRequest(traded, side, qty, OrderType.LIMIT, price, "MIS", tag)
         try:
             validate_order(req, self.cfg.risk.max_order_value, ref_price=t_ltp)
         except OrderValidationError as exc:
@@ -286,10 +344,11 @@ class ExecutionEngine:
             raise SignalRejected(f"broker error: {exc}")
         ack = self.clock.monotonic_ns()
         if sig.created_ns:
-            self.latency.record("signal_to_order_ms", sig.created_ns, ack)
+            pos.latency["signal_to_order_ms"] = self.latency.record("signal_to_order_ms", sig.created_ns, ack)
         if sig.trigger_ns:
-            self.latency.record("trigger_to_signal_ms", sig.trigger_ns, sig.created_ns or ack)
-        order = TrackedOrder(oid, "ENTRY", side, qty, req.price, ack, last_action_ns=ack)
+            pos.latency["trigger_to_signal_ms"] = self.latency.record(
+                "trigger_to_signal_ms", sig.trigger_ns, sig.created_ns or ack)
+        order = TrackedOrder(oid, "ENTRY", side, qty, req.price, ack, last_action_ns=ack, order_type=req.order_type)
         pos.entry = order
         self.positions[pos.pid] = pos
         self._by_order[oid] = (pos, order)
@@ -339,6 +398,7 @@ class ExecutionEngine:
         if hit is None:
             return
         pos, order = hit
+        order.acked = True
         if order.status.terminal and u.filled_qty <= order.filled:
             return  # stale/duplicate update
         delta = u.filled_qty - order.filled
@@ -354,12 +414,18 @@ class ExecutionEngine:
             else:
                 pos.exit_filled += delta
                 pos.exit_value += new_value
+                if pos.state is not PosState.EXITING:  # protective stop filled at the broker
+                    pos.state = PosState.EXITING
+                    pos.exit_reason = pos.exit_reason or "STOP"
+        prev = order.status
         order.status = u.status
         order.message = u.status_message
 
         if order.purpose == "ENTRY" and order.status.terminal:
             if order.filled > 0:
-                lat = self.latency.record("order_to_fill_ms", order.sent_ns, u.recv_mono_ns or self.clock.monotonic_ns())
+                lat = self.latency.record("order_to_fill_ms", order.sent_ns,
+                                          u.recv_mono_ns or self.clock.monotonic_ns())
+                pos.latency["order_to_fill_ms"] = lat
                 log.info("%s entry done: %d/%d @ %.2f (fill latency %.1f ms)", pos.pid, order.filled,
                          order.quantity, order.avg, lat)
             if u.status is OrderStatus.REJECTED:
@@ -369,15 +435,30 @@ class ExecutionEngine:
                 pos.state = PosState.CLOSED
                 pos.closed_at = self.clock.now()
                 self.risk.on_entry_abandoned()
+                self.on_closed(pos, None)
                 return
             if pos.state is PosState.ENTERING:
                 pos.state = PosState.OPEN
-        if order.purpose == "EXIT" and u.status is OrderStatus.REJECTED:
-            self.alerter.send(Alert(Level.CRITICAL if pos.exit_attempts >= 2 else Level.WARNING,
-                                    f"Exit rejected: {pos.traded.tradingsymbol}", u.status_message))
+        if order.purpose == "EXIT" and order.status.terminal and order.filled < order.quantity \
+                and pos.open_qty > 0 and prev is not order.status:
+            self._exit_order_died(pos, order, u)
         self._maybe_close(pos)
         if pos.state is PosState.EXITING:
             self._drive_exit(pos)
+        elif pos.state in (PosState.ENTERING, PosState.OPEN):
+            self._ensure_protection(pos)
+
+    def _exit_order_died(self, pos: ManagedPosition, order: TrackedOrder, u: OrderUpdate) -> None:
+        if u.status is OrderStatus.REJECTED:
+            if order.protective and not order.converted:
+                self._protection_failed(pos, f"protective stop rejected: {u.status_message}")
+            else:
+                self.alerter.send(Alert(Level.CRITICAL if pos.exit_attempts >= 2 else Level.WARNING,
+                                        f"Exit rejected: {pos.traded.tradingsymbol}", u.status_message))
+        elif u.status is OrderStatus.CANCELLED and not order.cancel_requested:
+            self.alerter.send(Alert(Level.WARNING, f"{'Protective stop' if order.protective else 'Exit'} for "
+                                    f"{pos.traded.tradingsymbol} cancelled outside the app",
+                                    "A replacement is being placed."))
 
     def _on_entry_fill(self, pos: ManagedPosition, delta: int, value: float, u: OrderUpdate) -> None:
         first = pos.entry_filled == 0
@@ -393,10 +474,77 @@ class ExecutionEngine:
             try:
                 pos.tracker = StopTracker(pos.signal.stop, u.avg_price, pos.side.sign, pos.signal.target)
             except InvalidStop as exc:
-                # Absolute stop already breached at our fill price: protect immediately.
-                self.alerter.send(Alert(Level.WARNING, f"{pos.pid} stop breached at fill", str(exc)))
+                # The stop is already breached at our fill price: protect immediately.
+                self.alerter.send(Alert(Level.WARNING, f"{pos.pid} invalid risk at fill", str(exc)))
                 pos.tracker = None
-                self.begin_exit(pos, "STOP_AT_FILL")
+                self.begin_exit(pos, "INVALID_RISK_AT_FILL")
+
+    # ======================================================================
+    # Protective stop at the broker
+    # ======================================================================
+    def _stop_trigger(self, pos: ManagedPosition) -> float:
+        side = pos.side.opposite
+        # Round towards the position: a stop is never widened by rounding.
+        return round_to_tick(pos.tracker.stop, pos.traded.tick_size, side.opposite)
+
+    def _ensure_protection(self, pos: ManagedPosition) -> None:
+        if not self.ex.protective_stop or pos.tracker is None or pos.open_qty <= 0:
+            return
+        if pos.tracker_ref is not PriceRef.TRADED and pos.traded.token != pos.underlying.token:
+            return  # stop measured on another instrument: cannot be expressed as a broker SL
+        live = pos.live_exit
+        if live is not None:
+            if live.protective and not live.converted and live.quantity - live.filled != pos.open_qty \
+                    and not live.cancel_requested:
+                self._modify(pos, live, quantity=live.filled + pos.open_qty)
+            return
+        side = pos.side.opposite
+        trigger = self._stop_trigger(pos)
+        tick = pos.traded.tick_size
+        price = self._sl_limit(trigger, side, tick)
+        req = OrderRequest(pos.traded, side, pos.open_qty, OrderType.SL, price, "MIS", self._tag(pos.strategy),
+                           trigger_price=trigger)
+        if not self.limiter.try_acquire(self.clock.monotonic_ns()):
+            log.warning("%s protective stop delayed by order rate limit", pos.pid)
+            return
+        try:
+            oid = self.broker.place_order(req)
+        except BrokerError as exc:
+            self._protection_failed(pos, f"protective stop placement failed: {exc}")
+            return
+        now = self.clock.monotonic_ns()
+        o = TrackedOrder(oid, "EXIT", side, pos.open_qty, price, now, last_action_ns=now,
+                         order_type=OrderType.SL, trigger=trigger, protective=True)
+        pos.exits.append(o)
+        self._by_order[oid] = (pos, o)
+        log.info("%s protective SL %s x%d trigger %.2f limit %.2f", pos.pid, side.value, pos.open_qty, trigger, price)
+
+    def _sl_limit(self, trigger: float, side: Side, tick: float) -> float:
+        """Limit price of the SL order: ``protective_sl_limit_ticks`` beyond the trigger
+        in the exit direction, so a triggered stop is marketable in a fast move."""
+        offset = self.ex.protective_sl_limit_ticks * tick
+        price = trigger - offset if side is Side.SELL else trigger + offset
+        return round_to_tick(max(tick, price), tick)
+
+    def _protection_failed(self, pos: ManagedPosition, why: str) -> None:
+        self.alerter.send(Alert(Level.CRITICAL, f"Protective stop FAILED for {pos.traded.tradingsymbol}",
+                                f"{why}. Exiting the position now."))
+        self.begin_exit(pos, "PROTECTIVE_STOP_FAILED")
+
+    def _sync_protective(self, pos: ManagedPosition) -> None:
+        live = pos.live_exit
+        if not live or not live.protective or live.converted or pos.tracker is None:
+            return
+        trigger = self._stop_trigger(pos)
+        if live.trigger is not None and abs(trigger - live.trigger) < pos.traded.tick_size / 2:
+            return
+        price = self._sl_limit(trigger, live.side, pos.traded.tick_size)
+        if self._modify(pos, live, price=price, trigger_price=trigger):
+            live.trigger, live.price = trigger, price
+
+    def _stop_moved(self, pos: ManagedPosition, old: float, reason: str) -> None:
+        pos.stop_history.append((self.clock.now().isoformat(timespec="seconds"), old, pos.tracker.stop, reason))
+        self._sync_protective(pos)
 
     # ======================================================================
     # Ticks: stops, targets
@@ -407,7 +555,10 @@ class ExecutionEngine:
                 continue
             if p.ref_token != tick.token:
                 continue
+            old = p.tracker.stop
             p.tracker.update(tick.ltp)
+            if p.tracker.stop != old:
+                self._stop_moved(p, old, "TRAIL")
             hit = p.tracker.check(tick.ltp)
             if hit:
                 self.begin_exit(p, hit)
@@ -421,13 +572,18 @@ class ExecutionEngine:
         if pos.state is not PosState.EXITING:
             pos.exit_reason = reason
             pos.state = PosState.EXITING
+            pos.exit_requested_ltp = self.store.ltp(pos.traded.token)
+            if reason == "STOP":
+                pos.stop_hit_ns = self.clock.monotonic_ns()
             log.info("%s EXIT requested: %s", pos.pid, reason)
+        elif reason.startswith("SQUAREOFF") or reason.startswith("STRATEGY"):
+            pos.stop_hit_ns = 0  # an urgent exit overrides waiting for a triggered stop
         if pos.entry_live:
             self._cancel(pos.entry)
         self._drive_exit(pos)
 
     def _drive_exit(self, pos: ManagedPosition) -> None:
-        """Make sure a correctly-sized exit order is working. Idempotent."""
+        """Make sure exactly one correctly-sized exit order is working. Idempotent."""
         if pos.state is not PosState.EXITING:
             return
         self._maybe_close(pos)
@@ -438,13 +594,58 @@ class ExecutionEngine:
         if need <= 0:
             return
         if live is not None:
-            if live.quantity - live.filled == need:
-                return
-            # size mismatch (more entry fills arrived) -> replace
-            self._cancel(live)
-            if not live.status.terminal:
-                return  # wait for cancel confirmation before re-placing
+            if live.cancel_requested:
+                return  # wait for the broker to confirm the cancel
+            if live.quantity - live.filled != need:
+                self._modify(pos, live, quantity=live.filled + need)
+            if live.protective and not live.converted:
+                waiting_for_stop = pos.stop_hit_ns and (
+                    self.clock.monotonic_ns() - pos.stop_hit_ns < self.ex.stop_trigger_grace_s * 1e9)
+                if not waiting_for_stop:
+                    self._convert_to_limit(pos, live)
+            return
         self._place_exit(pos, need)
+
+    def _exit_price(self, pos: ManagedPosition, side: Side) -> float | None:
+        ltp = self.store.ltp(pos.traded.token)
+        if ltp is None:
+            try:
+                ltp = self.broker.ltp([pos.traded]).get(pos.traded.token)
+            except BrokerError:
+                return None
+        if ltp is None:
+            return None
+        tick = pos.traded.tick_size
+        if pos.exit_attempts > self.ex.exit_max_attempts:
+            # Last resort: far through the market (bounded by market_protection_pct).
+            far = ltp * (1 + side.sign * self.ex.market_protection_pct / 100)
+            return round_to_tick(max(tick, far), tick, side)
+        return marketable_limit(ltp, side, tick, self.ex.exit_limit_buffer_ticks * max(1, pos.exit_attempts))
+
+    def _convert_to_limit(self, pos: ManagedPosition, live: TrackedOrder) -> None:
+        pos.exit_attempts += 1
+        price = self._exit_price(pos, live.side)
+        if price is None:
+            self.alerter.send(Alert(Level.CRITICAL, f"No price to exit {pos.traded.tradingsymbol}",
+                                    "Protective stop left in place."))
+            return
+        if self._modify(pos, live, price=price, order_type=OrderType.LIMIT):
+            live.converted = True
+            live.order_type = OrderType.LIMIT
+            live.price = price
+            log.info("%s protective SL converted to LIMIT exit @ %.2f", pos.pid, price)
+
+    def _modify(self, pos: ManagedPosition, order: TrackedOrder, **kw) -> bool:
+        try:
+            self.broker.modify_order(order.order_id, **kw)
+            order.last_action_ns = self.clock.monotonic_ns()
+            if kw.get("quantity"):
+                order.quantity = kw["quantity"]
+            return True
+        except BrokerError as exc:
+            log.warning("%s modify %s failed: %s", pos.pid, order.order_id, exc)
+            order.last_action_ns = self.clock.monotonic_ns()
+            return False
 
     def _place_exit(self, pos: ManagedPosition, qty: int) -> None:
         now_ns = self.clock.monotonic_ns()
@@ -453,22 +654,13 @@ class ExecutionEngine:
             return
         side = pos.side.opposite
         inst = pos.traded
-        ltp = self.store.ltp(inst.token)
-        if ltp is None:
-            try:
-                ltp = self.broker.ltp([inst]).get(inst.token)
-            except BrokerError:
-                ltp = None
         pos.exit_attempts += 1
-        aggression = self.ex.exit_limit_buffer_ticks * pos.exit_attempts
-        last_resort = pos.exit_attempts > self.ex.exit_max_attempts
-        if ltp is None or (last_resort and not inst.is_stock_option):
+        price = self._exit_price(pos, side)
+        if price is None:
             req = OrderRequest(inst, side, qty, OrderType.MARKET, None, "MIS", self._tag(pos.strategy),
                                self.ex.market_protection_pct)
         else:
-            req = OrderRequest(inst, side, qty, OrderType.LIMIT,
-                               marketable_limit(ltp, side, inst.tick_size, aggression), "MIS",
-                               self._tag(pos.strategy))
+            req = OrderRequest(inst, side, qty, OrderType.LIMIT, price, "MIS", self._tag(pos.strategy))
         try:
             validate_order(req, float("inf"))  # never block an exit on order-value caps
         except OrderValidationError as exc:
@@ -480,7 +672,7 @@ class ExecutionEngine:
             self.alerter.send(Alert(Level.CRITICAL if pos.exit_attempts >= 2 else Level.WARNING,
                                     f"Exit order failed for {inst.tradingsymbol}", str(exc)))
             return
-        o = TrackedOrder(oid, "EXIT", side, qty, req.price, now_ns, last_action_ns=now_ns)
+        o = TrackedOrder(oid, "EXIT", side, qty, req.price, now_ns, last_action_ns=now_ns, order_type=req.order_type)
         pos.exits.append(o)
         self._by_order[oid] = (pos, o)
         if pos.exit_attempts > self.ex.exit_max_attempts:
@@ -492,6 +684,7 @@ class ExecutionEngine:
             return
         try:
             self.broker.cancel_order(order.order_id)
+            order.cancel_requested = True
             order.last_action_ns = self.clock.monotonic_ns()
         except BrokerError as exc:
             log.warning("cancel %s failed: %s", order.order_id, exc)
@@ -499,45 +692,95 @@ class ExecutionEngine:
     def _maybe_close(self, pos: ManagedPosition) -> None:
         if pos.state is PosState.CLOSED or pos.entry_live or pos.entry_filled == 0:
             return
-        if pos.open_qty != 0 or pos.live_exit is not None:
+        if pos.open_qty != 0:
             return
+        live = pos.live_exit
+        if live is not None:
+            if live.filled < live.quantity and not live.cancel_requested:
+                self._cancel(live)  # e.g. a protective stop left over after a partial exit
+            if not live.status.terminal and live.filled < live.quantity:
+                pass  # closing anyway: position is flat; the cancel confirmation will follow
         pos.state = PosState.CLOSED
         pos.closed_at = self.clock.now()
         qty = pos.entry_filled
         gross = (pos.exit_avg - pos.entry_avg) * qty * pos.side.sign
         charges = round_trip_charges(pos.traded, pos.side, qty, pos.entry_avg, pos.exit_avg, self.cfg.charges).total
         net = gross - charges
+        exit_slip = None
+        if pos.exit_requested_ltp is not None:
+            exit_slip = round((pos.exit_requested_ltp - pos.exit_avg) * pos.side.sign, 4)
         rec = TradeRecord(pos.pid, pos.strategy, pos.traded.key, pos.side, qty, pos.entry_avg, pos.exit_avg,
                           pos.opened_at or pos.closed_at, pos.closed_at, round(gross, 2), round(charges, 2),
                           round(net, 2), pos.exit_reason,
-                          round((pos.entry_avg - pos.signal_traded_price) * pos.side.sign, 4) if not pos.adopted else 0.0)
+                          round((pos.entry_avg - pos.signal_traded_price) * pos.side.sign, 4) if not pos.adopted else 0.0,
+                          meta={"latency": dict(pos.latency), "exit_slippage": exit_slip,
+                                "stop_history": list(pos.stop_history),
+                                "initial_stop": pos.stop_history[0][1] if pos.stop_history else (
+                                    pos.tracker.stop if pos.tracker else None),
+                                "final_stop": pos.tracker.stop if pos.tracker else None,
+                                "token": pos.traded.token})
         self.closed_trades.append(rec)
         self.risk.on_trade_closed(pos.closed_at, net, charges, rec)
         log.info("%s CLOSED %s net %.2f (gross %.2f, charges %.2f)", pos.pid, pos.exit_reason, net, gross, charges)
-        self.on_closed(pos, net)
+        self.on_closed(pos, rec)
 
     # ======================================================================
-    # Timer: timeouts, exit re-pricing, polling fallback
+    # Timer: timeouts, protective-stop verification, exit re-pricing
     # ======================================================================
     def on_timer(self) -> None:
         now_ns = self.clock.monotonic_ns()
         for p in self.active():
             e = p.entry
-            if e and not e.status.terminal and now_ns - e.sent_ns > self.ex.entry_timeout_s * 1e9:
-                if now_ns - e.last_action_ns > self.ex.entry_timeout_s * 1e9 or e.last_action_ns == e.sent_ns:
+            timeout = (p.signal.entry_timeout_s if p.signal and p.signal.entry_timeout_s else self.ex.entry_timeout_s)
+            if e and not e.status.terminal and now_ns - e.sent_ns > timeout * 1e9:
+                if not e.cancel_requested or now_ns - e.last_action_ns > timeout * 1e9:
                     log.info("%s entry timed out with %d/%d filled; cancelling rest", p.pid, e.filled, e.quantity)
                     self._cancel(e)
+            live = p.live_exit
+            if live and live.protective and not live.acked and now_ns - live.sent_ns > self.ex.protective_verify_s * 1e9:
+                self._verify_protective(p, live)
             if p.state is PosState.EXITING:
                 live = p.live_exit
-                if live and now_ns - live.last_action_ns > self.ex.exit_retry_s * 1e9:
-                    self._reprice_exit(p, live)
-                elif live is None:
+                if live is None:
                     self._drive_exit(p)
+                elif live.protective and not live.converted:
+                    self._drive_exit(p)  # converts once the stop-trigger grace has passed
+                elif now_ns - live.last_action_ns > self.ex.exit_retry_s * 1e9:
+                    self._reprice_exit(p, live)
+            elif p.state in (PosState.OPEN, PosState.ENTERING) and p.live_exit is None:
+                self._ensure_protection(p)
+
+    def _verify_protective(self, pos: ManagedPosition, live: TrackedOrder) -> None:
+        try:
+            for u in self.broker.order_status([live.order_id]):
+                self.on_order_update(u)
+        except BrokerError as exc:
+            log.warning("protective stop status unavailable: %s", exc)
+        if live.acked:
+            return
+        if not getattr(live, "_alerted", False):
+            live._alerted = True  # type: ignore[attr-defined]
+            self.risk.block("uncertain order state")
+            self._protection_failed(pos, f"protective stop {live.order_id} not acknowledged by the broker")
 
     def _reprice_exit(self, pos: ManagedPosition, order: TrackedOrder) -> None:
-        """Exit not filled in time: cancel it; the next drive places a more aggressive one."""
-        order.last_action_ns = self.clock.monotonic_ns()
-        self._cancel(order)
+        """Exit not filled in time: modify it to a more aggressive price. If the
+        modify is refused, cancel it; a new exit is placed only after the broker
+        confirms the cancel."""
+        if order.cancel_requested:
+            return
+        pos.exit_attempts += 1
+        price = self._exit_price(pos, order.side)
+        if price is not None and self._modify(pos, order, price=price, order_type=OrderType.LIMIT
+                                              if order.order_type is not OrderType.LIMIT else None):
+            order.price = price
+            order.order_type = OrderType.LIMIT
+            order.converted = order.converted or order.protective
+        else:
+            self._cancel(order)
+        if pos.exit_attempts > self.ex.exit_max_attempts:
+            self.alerter.send(Alert(Level.CRITICAL, f"Exit for {pos.traded.tradingsymbol} still not filled",
+                                    f"attempt {pos.exit_attempts}, qty {pos.open_qty}. Check the position in Kite."))
 
     def poll_orders(self) -> None:
         """Pull fallback for missed push updates."""
@@ -551,7 +794,7 @@ class ExecutionEngine:
             log.warning("order poll failed: %s", exc)
 
     # ======================================================================
-    # Flatten / adopt (used by square-off and kill switch)
+    # Flatten / adopt (used by square-off, kill switch, restart recovery)
     # ======================================================================
     def cancel_pending_entries(self) -> None:
         for p in self.active():
@@ -565,9 +808,11 @@ class ExecutionEngine:
                 continue
             self.begin_exit(p, reason)
 
-    def adopt(self, bp: BrokerPosition, reason: str) -> ManagedPosition:
+    def adopt(self, bp: BrokerPosition, reason: str, resting: BrokerOrder | None = None) -> ManagedPosition:
         """Take over a broker position we are not tracking (restart, manual trade,
-        missed update) so the normal exit machinery can close it."""
+        missed update) so the normal exit machinery can close it. ``resting`` is an
+        existing exit-side order (e.g. our protective SL from before a restart):
+        it is reused, so no second exit order is placed."""
         side = Side.BUY if bp.net_qty > 0 else Side.SELL
         inst = self.store.instruments.setdefault(bp.instrument.token, bp.instrument)
         pos = ManagedPosition(
@@ -577,6 +822,13 @@ class ExecutionEngine:
             entry_filled=abs(bp.net_qty), entry_value=abs(bp.net_qty) * bp.avg_price, adopted=True,
             opened_at=self.clock.now(),
         )
+        if resting is not None:
+            now = self.clock.monotonic_ns()
+            o = TrackedOrder(resting.order_id, "EXIT", resting.side, resting.quantity, resting.price, now,
+                             last_action_ns=now, order_type=resting.order_type, trigger=resting.trigger_price,
+                             protective=resting.order_type is OrderType.SL, acked=True, filled=resting.filled_qty)
+            pos.exits.append(o)
+            self._by_order[o.order_id] = (pos, o)
         self.positions[pos.pid] = pos
         self.subscribe(inst)
         self.alerter.send(Alert(Level.WARNING, f"Adopted untracked position {inst.tradingsymbol}",

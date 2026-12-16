@@ -83,7 +83,7 @@ class Scripted(Strategy):
             out.append(self.queue.pop(0)(ctx, tick))
         return out
 
-    def on_position_closed(self, ctx, token, net_pnl, reason):
+    def on_position_closed(self, ctx, token, net_pnl, reason, record=None):
         self.closed.append((token, net_pnl, reason))
 
 

@@ -44,6 +44,9 @@ class SessionConfig:
     square_off: time = time(15, 10)
     # Seconds allowed to confirm flat positions before escalating to CRITICAL alerts.
     square_off_confirm_timeout_s: int = 120
+    # Exchange holidays (YYYY-MM-DD). Fill from NSE's official circular each year;
+    # the app refuses to start a trading session on these dates.
+    holidays: list = field(default_factory=list)
 
 
 @dataclass
@@ -56,6 +59,8 @@ class RiskConfig:
     max_order_value: float = 200000.0  # rupees per order, guards against fat-finger sizing
     # Max seconds since last tick on a subscribed instrument before entries are blocked.
     stale_tick_seconds: float = 10.0
+    max_total_exposure: float = 500000.0  # rupees: sum of open position values incl. the new one
+    max_aggregate_risk: float = 5000.0  # rupees: sum of (entry - stop) x qty over open positions
 
 
 @dataclass
@@ -73,6 +78,13 @@ class ExecutionConfig:
     max_orders_per_day: int = 3000
     reconcile_interval_s: float = 15.0
     order_poll_interval_s: float = 2.0
+    # Broker-side protective stop: an SL (stop-limit) order rests at the broker for every
+    # open position, so the stop survives an app crash or disconnect.
+    protective_stop: bool = True
+    protective_sl_limit_ticks: int = 20  # SL limit price this many ticks beyond the trigger
+    protective_verify_s: float = 5.0  # broker must acknowledge the SL within this time
+    stop_trigger_grace_s: float = 3.0  # let a triggered SL fill before converting it to a limit exit
+    ack_timeout_s: float = 5.0  # unacknowledged orders older than this block new entries
 
 
 @dataclass
@@ -129,6 +141,7 @@ class AppConfig:
     paper: PaperConfig = field(default_factory=PaperConfig)
     charges: ChargesConfig = field(default_factory=ChargesConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
+    dashboard_port: int = 8765  # 0 disables the dashboard; always bound to 127.0.0.1
     instruments: list[InstrumentConfig] = field(default_factory=list)
     strategies: list[dict] = field(default_factory=list)
 

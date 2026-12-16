@@ -125,6 +125,8 @@ def test_stop_hit_while_entry_partially_filled_cancels_rest_and_exits(tmp_path):
     assert p.exits[0].quantity == 5  # exit sized to what actually filled
     h.broker.fills_enabled = True
     h.tick(RELIANCE, 2480)
+    h.advance(4)  # SL limit (2489) is above the market: converted after the grace period
+    h.tick(RELIANCE, 2480)
     h.tick(RELIANCE, 2480)
     assert p.state is PosState.CLOSED and p.exit_filled == 5 and p.entry_filled == 5
 
@@ -149,12 +151,14 @@ def test_unfilled_exit_is_repriced_and_alerts_when_stuck(tmp_path):
     h.broker.fills_enabled = False
     h.tick(RELIANCE, 2485)
     assert p.state is PosState.EXITING
-    first = p.exits[0]
+    [sl] = p.exits
+    assert sl.protective
     h.advance(10)
-    assert first.status is OrderStatus.CANCELLED
-    assert len(p.exits) >= 3
-    prices = [o.price for o in p.exits if o.price]
-    assert prices == sorted(prices, reverse=True)  # each sell more aggressive
+    # still ONE exit order: the protective SL was converted and re-priced by modification
+    assert len(p.exits) == 1 and sl.converted and not sl.status.terminal
+    prices = [m[1] for m in h.broker.modifications if m[0] == sl.order_id and m[1] is not None]
+    assert len(prices) >= 3 and prices == sorted(prices, reverse=True)  # each more aggressive
+    assert prices[-1] < 2485 * 0.99  # last resort far through the market
     assert any("still not filled" in t for t in h.alerts.titles(Level.CRITICAL))
     h.broker.fills_enabled = True
     h.tick(RELIANCE, 2484)
