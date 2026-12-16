@@ -1,0 +1,57 @@
+# Copy to config.toml and edit. Times are IST.
+mode = "paper"                 # paper = simulated fills on live Kite data. "live" also needs
+                               # ALGOTRADE_ALLOW_LIVE=I_ACCEPT_REAL_MONEY_RISK in the environment.
+data_dir = "./data"            # risk state (SQLite) and the Kite access token live here
+kite_api_key_env = "KITE_API_KEY"
+kite_access_token_file = "./data/access_token.txt"
+warmup_days = 5                # history preloaded for indicator warm-up
+candle_history = 500           # completed candles kept in memory per instrument/timeframe
+
+[session]
+first_entry = "09:20"
+last_entry = "14:45"           # no new entries at or after this
+square_off = "15:10"           # must be >= 5 min before Zerodha's auto square-off (15:25 equity)
+square_off_confirm_timeout_s = 120
+
+[risk]
+max_trades_per_day = 5
+max_daily_loss = 2000          # rupees, net of charges, realized + open MTM
+max_open_positions = 1
+cooldown_seconds = 300         # since the last entry or exit
+square_off_on_daily_loss = true
+max_order_value = 200000
+stale_tick_seconds = 10
+
+[execution]
+entry_order_type = "LIMIT"     # marketable limit; MARKET sends market_protection_pct
+entry_limit_buffer_ticks = 2
+entry_timeout_s = 10           # cancel unfilled remainder after this
+exit_limit_buffer_ticks = 5
+exit_retry_s = 5
+exit_max_attempts = 5
+market_protection_pct = 2.0
+
+[paper]
+slippage_ticks = 1
+partial_fill_ratio = 1.0
+
+[[instruments]]
+symbol = "NSE:RELIANCE"
+timeframes = [1, 5, 15]
+quantity = 10                  # shares
+
+[[instruments]]
+symbol = "NSE:NIFTY 50"
+timeframes = [1, 3, 5]
+quantity = 1                   # lots
+options_name = "NIFTY"         # enables OptionExecution on this underlying
+options_exchange = "NFO"
+strike_step = 50
+
+# Strategies are plain Python classes (see strategies/template.py). None ship with the app.
+# [[strategies]]
+# name = "my_strategy"
+# class = "strategies.template:TemplateStrategy"
+# symbols = ["NSE:NIFTY 50"]
+# windows = [["09:20", "11:30"], ["13:30", "14:45"]]
+# params = { }
