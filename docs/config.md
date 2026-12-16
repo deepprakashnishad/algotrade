@@ -1,6 +1,7 @@
 # Configuration reference
 
 `config.toml` (copy `config.example.toml`). All times are IST, `"HH:MM"`. Unknown strategy parameters are rejected at startup.
+The CLI loads `.env` from the directory containing the selected config file before reading configuration. Put credentials there as `KITE_API_KEY=...` and `KITE_API_SECRET=...`; the existing process environment takes precedence. Keep `kite_api_key_env` set to the variable name `KITE_API_KEY`, not the API key value.
 
 ## Top level
 

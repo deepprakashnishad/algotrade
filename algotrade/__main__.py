@@ -9,13 +9,15 @@ import os
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 from .clock import SystemClock
 from .config import load_config
 
 
 def _login(cfg) -> None:
     from kiteconnect import KiteConnect
-
+    print(cfg)
     api_key = os.environ.get(cfg.kite_api_key_env)
     secret = os.environ.get("KITE_API_SECRET")
     if not api_key or not secret:
@@ -121,6 +123,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--to", dest="date_to", help="replay from Kite history: end date YYYY-MM-DD")
     p.add_argument("--oos", type=float, default=0.3, help="replay: out-of-sample fraction of trading days")
     a = p.parse_args(argv)
+    load_dotenv(Path(a.config).resolve().parent / ".env")
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     cfg = load_config(a.config)

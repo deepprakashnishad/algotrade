@@ -16,7 +16,7 @@ pip install -e ".[dev]"
 pytest                                   # 139 offline tests, no network, no broker
 
 cp config.example.toml config.toml       # edit holidays, risk limits, which stocks are enabled
-export KITE_API_KEY=... KITE_API_SECRET=...
+                                       # create .env beside config.toml with KITE_API_KEY and KITE_API_SECRET
 python -m algotrade login                # daily: saves the access token to data/
 python -m algotrade run                  # paper mode; dashboard at http://127.0.0.1:8765
 python -m algotrade status               # today's persisted risk state and trade journal
@@ -26,6 +26,7 @@ python -m algotrade replay --csv-dir path/to/csvs              # ... or from <SY
 ```
 
 Optional Telegram alerts: set `ALGOTRADE_TELEGRAM_TOKEN` and `ALGOTRADE_TELEGRAM_CHAT_ID`.
+The CLI loads a `.env` file beside the selected config file; `.env` is git-ignored. Keep credentials there, not in `config.toml`.
 
 ## Documentation
 
@@ -55,3 +56,5 @@ algotrade/
   dashboard.py  local web dashboard (127.0.0.1 only, CSRF token on every POST)
   app.py        single-threaded event loop and wiring
 ```
+
+Run conda activate algotrade every time you open a new Anaconda Prompt to work on the app. After that the python -m algotrade ... commands work as written.

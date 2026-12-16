@@ -1,0 +1,8 @@
+Metadata-Version: 2.4
+Name: algotrade
+Version: 0.1.0
+Summary: Personal intraday/scalping algo trading foundation for Zerodha Kite Connect
+Requires-Python: >=3.11
+Requires-Dist: kiteconnect>=5.2
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
