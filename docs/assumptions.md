@@ -23,13 +23,18 @@ Decisions made where the spec left room. Each one can be changed. They are liste
 
 15. **Broker-side SL** is a stop-limit (SL) order with its limit 20 ticks beyond the trigger, not SL-M. SEBI's 2026 rules require market protection on SL-M, and a limit keeps fills bounded. In a gap through the trigger and the limit, the app converts the order to a marketable limit after 3 s.
 16. **Exits modify the resting SL** into a limit order instead of placing a separate sell. This means there is never a moment with two sell orders that could both fill and leave a short position.
-17. **Restart policy:** a position found open at the broker on startup is adopted and **exited**. It is not resumed, because the setup, R levels and extension state aren't restored. Its existing SL is reused as the exit order. A trade closed this way does **not** count toward the stock's 10-trade quota, because the strategy can't tie it to a setup. You may want to count it by hand.
+17. **Restart policy:** swing and long-term positions are resumed. An intraday position found open at the broker on startup is adopted and **exited**. It is not resumed, because the setup, R levels and extension state aren't restored. Its existing SL is reused as the exit order. A trade closed this way does **not** count toward the stock's 10-trade quota, because the strategy can't tie it to a setup. You may want to count it by hand.
 18. **Paper and live progress are kept separately**, so paper trades don't use up live quota.
 19. **In live mode every stock starts disabled**, regardless of `enabled = true` in the config.
 20. **Shadow V0** runs on every watchlist stock. The real V0 runs only on enabled ones.
 21. **Global cooldown** (`cooldown_seconds`) applies across all stocks. The example config sets 60 s.
 22. **Indicators carry across days** (only VWAP resets), like Kite charts.
 23. **Replay:** filter J can't be evaluated because there's no bid/ask, so V9 has no replay trades. Ambiguous bars are resolved against the trade.
+
+23a. **Overnight holding** is limited to paper mode and replay. A live position would have no protective stop at the broker overnight (see [timeframes.md](timeframes.md)).
+23b. **Long-term entries:** "the candle immediately after the setup" is the next trading day, inside its entry window. The spec was written for 2m candles, so this is configurable (`setup_valid_candles`, `setup_low_invalidates` and the entry window, per profile).
+23d. **Replay of other strategies** applies no account-level limits and gives tick strategies two prices per bar (see [adding-a-strategy.md](adding-a-strategy.md)).
+23c. **Exits decided at 15:30** for swing and long-term are filled at the next open, not at the closing price.
 
 ## Things I could not verify
 

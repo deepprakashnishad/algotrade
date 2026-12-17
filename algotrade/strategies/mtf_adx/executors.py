@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
 
+from ...codec import saved
 from ...config import ChargesConfig
 from ...execution.charges import round_trip_charges
 from ...execution.validation import round_to_tick
@@ -23,6 +24,7 @@ from ...models import Direction, Instrument, Side
 from ...strategy.stops import FixedStop, PriceRef, Target
 
 
+@saved
 @dataclass
 class EntryRequest:
     token: int
@@ -104,6 +106,7 @@ class RealExecutor:
         return self.ctx.exit(token, "ENTRY_CANCELLED")
 
 
+@saved
 @dataclass
 class _VPos:
     req: EntryRequest
@@ -203,7 +206,8 @@ class VirtualBook:
         px = round_to_tick(max(inst.tick_size, px), inst.tick_size, Side.SELL)
         qty = v.req.qty
         gross = (px - v.entry_price) * qty
-        chg = round_trip_charges(inst, Side.BUY, qty, v.entry_price, px, self.charges).total
+        overnight = bool(v.entry_time and now and v.entry_time.date() != now.date())
+        chg = round_trip_charges(inst, Side.BUY, qty, v.entry_price, px, self.charges, delivery=overnight).total
         del self.pos[token]
         self.on_closed(token, ClosedInfo(True, qty, v.entry_price, px, v.entry_time, now, round(gross, 4),
                                          round(chg, 4), round(gross - chg, 4), reason, price, {},

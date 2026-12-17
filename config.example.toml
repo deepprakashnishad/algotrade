@@ -1,5 +1,5 @@
 # Copy to config.toml and edit. Times are IST.
-mode = "paper"                 # paper = simulated fills on live Kite data. "live" also needs
+mode = "paper"                  # paper = simulated fills on live Kite data. "live" also needs
                                # ALGOTRADE_ALLOW_LIVE=I_ACCEPT_REAL_MONEY_RISK in the environment.
 data_dir = "./data"            # risk state (SQLite) and the Kite access token live here
 kite_api_key_env = "KITE_API_KEY"
@@ -19,14 +19,14 @@ square_off_confirm_timeout_s = 120
 holidays = []
 
 [risk]
-max_trades_per_day = 20        # across all stocks (each stock also has its own 10-trade test quota)
+max_trades_per_day = 40        # across all stocks (each stock also has its own 10-trade test quota)
 max_daily_loss = 500           # rupees, net of charges, realized + open MTM. Persists across restarts.
-max_open_positions = 5
+max_open_positions = 10
 cooldown_seconds = 60          # since the last entry or exit, across all stocks
 max_total_exposure = 50000     # rupees: sum of open position values incl. the new one
-max_aggregate_risk = 200       # rupees: sum of (entry - stop) x qty over open positions
+max_aggregate_risk = 400       # rupees: sum of (entry - stop) x qty over open positions
 square_off_on_daily_loss = true
-max_order_value = 200000
+max_order_value = 20000
 stale_tick_seconds = 10
 
 [execution]
@@ -76,6 +76,7 @@ trade_limit = 10               # completed real trades per stock before REVIEW_P
 approve_increment = 10
 virtual_slippage_ticks = 1     # shadow fills: on top of bid/ask
 shadow_enabled = true
+profiles = ["swing"]
 
 watchlist = [
   { symbol = "NSE:RELIANCE", enabled = true },
@@ -115,3 +116,45 @@ watchlist = [
 # filters = ["A", "H"]
 # entry_mode = "LIVE_BREAK"        # LIVE_BREAK | CLOSE_CONFIRMATION | CONFIRM_AND_RETEST
 # exit_mode = "EXTEND_3R_5R"       # EXTEND_3R_5R | FIXED_3R | FIXED_4R | FIXED_5R | PROGRESSIVE | EXTEND_PROTECT_1R
+
+[trading_profiles.scalping]
+trend = "15m"
+pullback = "5m"
+execution = "2m"
+overnight = false
+mandatory_square_off = true
+first_entry = "09:30"
+last_entry = "14:45"
+max_holding_seconds = 21600
+product = "MIS"
+live_enabled = true
+
+[trading_profiles.intraday]
+trend = "60m"
+pullback = "15m"
+execution = "5m"
+overnight = false
+mandatory_square_off = true
+first_entry = "09:30"
+last_entry = "14:45"
+max_holding_seconds = 21600
+product = "MIS"
+live_enabled = true
+
+[trading_profiles.swing]
+trend = "1d"
+pullback = "1h"
+execution = "15m"
+overnight = true
+mandatory_square_off = false
+product = "CNC"
+live_enabled = false
+
+[trading_profiles.long-term]
+trend = "1M"
+pullback = "1w"
+execution = "1d"
+overnight = true
+mandatory_square_off = false
+product = "CNC"
+live_enabled = false

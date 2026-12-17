@@ -120,6 +120,8 @@ class RiskManager:
         self.store.save(self.state)
 
     def on_trade_closed(self, now: datetime, net_pnl: float, charges: float, record=None) -> None:
+        """``net_pnl``: today's part of the result. For a position held overnight that
+        leaves out what earlier days already counted; ``record`` has the whole trade."""
         self.state.realized += net_pnl
         self.state.charges += charges
         self.state.last_exit_ts = now.timestamp()

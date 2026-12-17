@@ -71,6 +71,10 @@ class StrategyParams:
     stop_buffer_ticks: int = 1
     max_entry_slippage_ticks: int = 10
     max_entry_slippage_r: float = 0.3
+    # How long a setup can trigger an entry, in execution candles after the setup candle.
+    # With intraday candles it also ends with the day; daily candles count trading days.
+    setup_valid_candles: int = 1
+    setup_low_invalidates: bool = True  # drop the setup when the price reaches its low before the entry
     retest_expiry_s: float = 240.0
     first_entry: time = time(9, 30)
     last_entry: time = time(14, 45)
@@ -129,7 +133,7 @@ DEFAULT_SHADOW_VARIANTS = [
     VariantConfig("X5", "Exit: conditional extension + 1R lock at 3R", exit_mode="EXTEND_PROTECT_1R"),
 ]
 
-REAL_VARIANT = VariantConfig("V0", "Original baseline (real orders)")
+REAL_VARIANT = VariantConfig("V0", "Original baseline")
 
 
 def _coerce(cls, data: dict):
@@ -155,7 +159,16 @@ def parse_params(raw: dict | None) -> StrategyParams:
         raise ValueError("default_quantity cannot exceed max_test_quantity")
     if not p.first_entry < p.last_entry:
         raise ValueError("first_entry must be before last_entry")
+    if type(p.setup_valid_candles) is not int or p.setup_valid_candles < 1:
+        raise ValueError("setup_valid_candles must be a whole number, 1 or more")
+    if type(p.setup_low_invalidates) is not bool:
+        raise ValueError("setup_low_invalidates must be true or false")
     return p
+
+
+def with_profile_window(raw: dict, profile) -> dict:
+    """Entry window: the strategy's own ``first_entry``/``last_entry``, else the profile's."""
+    return {"first_entry": profile.first_entry, "last_entry": profile.last_entry, **raw}
 
 
 def parse_variants(raw: list[dict] | None) -> list[VariantConfig]:

@@ -1,13 +1,26 @@
-"""Deterministic historical replay for MTF_ADX_PULLBACK_V1.
+"""Deterministic historical replay for MTF_ADX_PULLBACK_V1, plus history loading
+shared with the replay of other strategies (``strategy_replay.py``).
 
 Uses the SAME strategy code as live trading (rules, filters, exit policies,
-state machine), driven by 1-minute OHLCV bars instead of ticks:
+state machine), driven by OHLCV bars instead of ticks:
 
-- Strictly chronological. A 2/5/15-minute candle becomes visible only after
-  its last 1-minute bar has been processed (no look-ahead, no future leakage).
+- Strictly chronological. A candle of any timeframe becomes visible only once
+  it has completed (no look-ahead, no future leakage).
+- With Kite history every timeframe of the profile is fetched at its own
+  interval, so a 15m or 1d role is not limited by 1-minute data. The bars that
+  drive entries and exits are the execution timeframe's own candles, with two
+  exceptions: 1-minute bars for 2m execution (same 60-day request limit, finer
+  price path) and 15-minute bars for daily or longer execution, because entries
+  are only allowed at certain times of the day.
 - Intrabar order is unknown and never invented: see ``VariantRunner.on_bar``
   for the conservative rules (ambiguous bars are discarded or assume the stop).
-- Indicators are warmed up on the first days; no trades until ready.
+- Indicators are warmed up on history before the first replay date (Kite), or
+  on the first days of the files (CSV); no trades until ready.
+- Profiles with mandatory square-off (scalping, intraday) are flat every day.
+  Overnight profiles (swing, long-term) keep positions until their own exit,
+  and pay delivery charges on them. An exit decided on a candle that closes with
+  the session fills at the next open. Trades still open when the data ends are
+  closed at the last price as END_OF_DATA.
 - Every variant (V0 + shadow variants) runs as a hypothetical book with the
   configured slippage and the real Zerodha charge schedule.
 - Trading dates are split chronologically into in-sample / out-of-sample.
@@ -20,36 +33,40 @@ Input: a directory of CSV files ``<SYMBOL>.csv`` with columns
 from __future__ import annotations
 
 import csv
+import json
 import logging
-from collections import defaultdict
-from dataclasses import dataclass
+from collections import Counter, defaultdict, deque
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from typing import Callable
 
 from .clock import IST, to_ist
 from .config import ChargesConfig
 from .indicators import IndicatorSeries, Snapshot
-from .marketdata.candles import bucket_start
+from .marketdata.candles import SESSION_CLOSE, SESSION_OPEN, bucket_end, bucket_start, candle_end
+from .marketdata.kite_feed import HISTORY_TIMEFRAMES, HistoricalLoader, history_days
 from .models import Candle, Instrument, InstrumentType, Tick
-from .strategies.mtf_adx.conditions import BuyRules
+from .strategies.mtf_adx.conditions import BuyRules, Evaluation
 from .strategies.mtf_adx.core import VariantRunner
 from .strategies.mtf_adx.executors import VirtualBook
 from .strategies.mtf_adx.params import REAL_VARIANT, StrategyParams, VariantConfig, parse_variants
-from .strategies.mtf_adx.persistence import StrategyDB
+from .journal import StrategyDB
+from .timeframes import DAY_MIN, DEFAULT_PROFILES, parse_profile, TradingProfile
 
 log = logging.getLogger("algotrade.replay")
 
-SESSION_OPEN, SESSION_CLOSE = time(9, 15), time(15, 30)
+DAILY_EXECUTION_BARS = 15  # minutes: the bars that drive daily or longer execution
 
 
 def load_csv(path: Path, token: int) -> list[Candle]:
-    out = []
+    by_timestamp: dict[datetime, Candle] = {}
     with open(path, newline="") as fh:
         for row in csv.DictReader(fh):
             ts = to_ist(datetime.fromisoformat(row["date"]))
-            out.append(Candle(token, 1, ts, float(row["open"]), float(row["high"]), float(row["low"]),
-                              float(row["close"]), int(float(row.get("volume") or 0)), True))
-    return sorted(out, key=lambda c: c.start)
+            by_timestamp[ts] = Candle(token, 1, ts, float(row["open"]), float(row["high"]), float(row["low"]),
+                                      float(row["close"]), int(float(row.get("volume") or 0)), True)
+    return [by_timestamp[t] for t in sorted(by_timestamp)]
 
 
 class _Agg:
@@ -61,7 +78,7 @@ class _Agg:
 
     def open_bucket(self, bar: Candle) -> list[Candle]:
         """Called BEFORE the bar is evaluated: closes a bucket that ended without
-        its last minute (a gap) and opens the bucket ``bar`` belongs to, so the
+        its last bar (a gap) and opens the bucket ``bar`` belongs to, so the
         forming candle's open is known. Returns candles completed by the gap."""
         b = bucket_start(bar.start, self.tf, SESSION_OPEN, SESSION_CLOSE)
         out = []
@@ -70,7 +87,8 @@ class _Agg:
             out.append(self.cur)
             self.cur = None
         if self.cur is None and b is not None:
-            self.cur = Candle(self.token, self.tf, b, bar.open, bar.high, bar.low, bar.close, 0, False, 0)
+            # only the open is known before the bar is evaluated
+            self.cur = Candle(self.token, self.tf, b, bar.open, bar.open, bar.open, bar.open, 0, False, 0)
         return out
 
     def add(self, bar: Candle) -> list[Candle]:
@@ -85,8 +103,7 @@ class _Agg:
         c.close = bar.close
         c.volume += bar.volume
         c.ticks += 1
-        close = datetime.combine(c.start.date(), SESSION_CLOSE, IST)
-        if bar.start + timedelta(minutes=1) >= min(c.start + timedelta(minutes=self.tf), close):
+        if bar.start + timedelta(minutes=bar.timeframe) >= bucket_end(c.start, self.tf):
             c.complete = True
             self.cur = None
             return [c]
@@ -96,25 +113,49 @@ class _Agg:
 class ReplayView:
     session_open = "09:15"
 
-    def __init__(self, instruments: dict[int, Instrument], charges: ChargesConfig, p: StrategyParams):
+    def __init__(self, instruments: dict[int, Instrument], charges: ChargesConfig, p: StrategyParams,
+                 profile: TradingProfile | None = None, native: dict[int, dict[int, list[Candle]]] | None = None):
         self.instruments = instruments
         self.charges = charges
         self.p = p
+        self.profile = profile or DEFAULT_PROFILES["scalping"]
+        self.role_tf = {
+            2: self.profile.execution.minutes,
+            5: self.profile.pullback.minutes,
+            15: self.profile.trend.minutes,
+        }
+        self.execution_tf = self.role_tf[2]
+        self.timeframes = sorted(set(self.role_tf.values()))
+        # Higher-timeframe history supplied ready-made; the rest is built from the bars.
+        # Daily or longer execution candles are both: ready-made, and built for the forming one.
+        self.native = {t: {tf: deque(cs) for tf, cs in (native or {}).get(t, {}).items()
+                           if tf in self.timeframes and (tf != self.execution_tf or tf >= DAY_MIN)}
+                       for t in instruments}
         self.series: dict[int, dict[int, IndicatorSeries]] = {}
         self.aggs: dict[int, dict[int, _Agg]] = {}
         self._now = datetime(2000, 1, 1, tzinfo=IST)
         for t in instruments:
             ip = p.indicators
             self.series[t] = {tf: IndicatorSeries(tf, ip.dmi_period, ip.sma_fast, ip.sma_slow, ip.volume_period,
-                                                  history=max(400, ip.sma_slow + 50)) for tf in (2, 5, 15)}
-            self.aggs[t] = {tf: _Agg(t, tf) for tf in (2, 5, 15)}
+                                                  history=max(400, ip.sma_slow + 50)) for tf in self.timeframes}
+            self.aggs[t] = {tf: _Agg(t, tf) for tf in self.timeframes
+                            if tf not in self.native[t] or tf == self.execution_tf}
+
+    def advance(self, now: datetime) -> None:
+        """Move the clock and reveal the ready-made candles that are final by ``now``."""
+        self._now = now
+        for tok, by_tf in self.native.items():
+            for tf, pending in by_tf.items():
+                while pending and candle_end(pending[0]) <= now:
+                    self.series[tok][tf].update(pending.popleft())
 
     def s(self, token: int, tf: int, k: int | None = None) -> list[Snapshot]:
-        ser = self.series[token][tf]
+        actual = self.role_tf[tf]
+        ser = self.series[token][actual]
         return list(ser.snapshots) if k is None else ser.last(k)
 
     def forming2(self, token: int) -> Candle | None:
-        return self.aggs[token][2].cur
+        return self.aggs[token][self.execution_tf].cur
 
     def instrument(self, token: int) -> Instrument:
         return self.instruments[token]
@@ -131,9 +172,16 @@ class ReplayView:
     def ready(self, token: int) -> bool:
         ip = self.p.indicators
         ser = self.series[token]
-        need = {2: ip.min_candles_2m, 5: ip.min_candles_5m, 15: ip.min_candles_15m}
-        return all(ser[tf].count >= n and ser[tf].latest.adx is not None for tf, n in need.items()) \
-            and ser[2].latest.sma200 is not None
+        need = {
+            self.role_tf[2]: ip.min_candles_2m,
+            self.role_tf[5]: ip.min_candles_5m,
+            self.role_tf[15]: ip.min_candles_15m,
+        }
+        if not all(ser[tf].count >= n and ser[tf].latest is not None and ser[tf].latest.adx is not None
+                   for tf, n in need.items()):
+            return False
+        execution = ser[self.execution_tf].latest
+        return execution is not None and execution.sma200 is not None
 
 
 @dataclass
@@ -141,12 +189,75 @@ class ReplayResult:
     trades: list[dict]
     in_sample_end: date | None
     days: list[date]
+    signals: int = 0  # entry signals given (MTF_ADX_PULLBACK: candles that passed all trend rules, for V0)
+    rejections: dict[str, int] = field(default_factory=dict)  # why some did not become trades
+    candles_checked: int | None = None  # MTF_ADX_PULLBACK only: red candles in the entry window
+    rule_passes: dict[str, int] = field(default_factory=dict)  # ... and how many of them passed each rule
+
+
+NOT_TRADED = {  # V0's setup outcomes in plain words; a code that isn't here is shown as it is
+    "SMA_PROXIMITY": "too far from SMA 20",
+    "SETUP_LOW_BREACHED": "price reached the setup candle's low before the entry",
+    "AMBIGUOUS_BAR": "one bar touched both the entry and the setup low, so the order is unknown",
+    "NEXT_CANDLE_CLOSED_WITHOUT_ENTRY": "the next candle did not reach the entry",
+    "VALID_CANDLES_PASSED": "no candle reached the entry in time",
+    "SESSION_END": "the day ended first",
+    "ENTRY_WINDOW_ENDED": "entry hours had ended",
+    "ENTRY_TOO_EXTENDED": "price had already moved too far past the entry",
+    "TREND_CONDITIONS_INVALID": "the trend rules no longer held at the entry",
+    "INVALID_RISK": "the entry was not above the stop",
+}
+
+
+def _count_candle(tok: int, ev: Evaluation, view: ReplayView, runner: VariantRunner, funnel: Counter,
+                  passes: Counter) -> None:
+    """Counts what ``VariantRunner._maybe_new_setup`` looks at: setup candles in the entry window."""
+    p = runner.p
+    if not runner.rules.is_setup_candle(view.s(tok, 2, 1)[-1]):
+        return
+    if not runner.daily and not (p.first_entry <= view.now().time() < p.last_entry):
+        return
+    funnel["checked"] += 1
+    funnel["passed"] += ev.ok
+    role = {"2m": str(view.profile.execution), "5m": str(view.profile.pullback), "15m": str(view.profile.trend)}
+    for name, ok in ev.conditions.items():
+        prefix, _, rest = name.partition("_")
+        passes[f"{role.get(prefix, prefix)} {rest.replace('_', ' ')}"] += ok
+
+
+def _not_traded(db: StrategyDB, passed: int) -> dict[str, int]:
+    """Why V0's setups did not become trades, most common first."""
+    out: Counter = Counter()
+    rows = db.query("SELECT outcome, reasons FROM setups WHERE run_mode='replay' AND variant='V0'")
+    for r in rows:
+        if r["outcome"] != "ENTERED":
+            codes = [c.split(":")[0] for c in json.loads(r["reasons"])]
+            out[NOT_TRADED.get(codes[0], codes[0]) if codes else r["outcome"]] += 1
+    if passed > len(rows):
+        out["another setup or trade was already open"] = passed - len(rows)
+    return dict(out.most_common())
+
+
+def split_samples(rows: list[dict], days: list[date], oos_fraction: float) -> date | None:
+    """Marks every trade as in or out of sample. Returns the first out-of-sample day."""
+    split = days[int(len(days) * (1 - oos_fraction))] if days and 0 < oos_fraction < 1 else None
+    for row in rows:
+        row["sample"] = "OUT_OF_SAMPLE" if split and row["trading_date"] >= split.isoformat() else "IN_SAMPLE"
+        row["details"]["sample"] = row["sample"]
+    return split
 
 
 def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[VariantConfig] | None = None,
                charges: ChargesConfig | None = None, db: StrategyDB | None = None, oos_fraction: float = 0.3,
-               square_off: time = time(15, 10)) -> ReplayResult:
-    """``data``: symbol -> 1-minute candles (all instruments NSE equity)."""
+               square_off: time = time(15, 10), profile: TradingProfile | str = "scalping",
+               native: dict[str, dict[int, list[Candle]]] | None = None, trade_from: date | None = None,
+               on_progress: Callable[[int, int], None] | None = None) -> ReplayResult:
+    """``data``: symbol -> bars that drive the replay, all of one timeframe no longer
+    than the execution timeframe (all instruments NSE equity).
+    ``native``: symbol -> timeframe -> completed higher-timeframe candles. Missing
+    ones are built from the bars.
+    ``trade_from``: earlier bars only warm up the indicators.
+    ``on_progress(done, total)`` is called after each replayed day."""
     charges = charges or ChargesConfig()
     variants = [VariantConfig(**{**REAL_VARIANT.__dict__, "description": "Baseline (replay)"})] + [
         v for v in (variants if variants is not None else parse_variants(None)) if v.id != "V0"]
@@ -156,92 +267,170 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
         instruments[tok] = Instrument(tok, sym, "NSE", InstrumentType.EQ, 1, 0.05)
         for c in data[sym]:
             c.token = tok
-    view = ReplayView(instruments, charges, p)
+    if isinstance(profile, str):
+        profile = parse_profile(profile)
+    by_symbol = {inst.tradingsymbol: tok for tok, inst in instruments.items()}
+    view = ReplayView(instruments, charges, p, profile,
+                      {by_symbol[sym]: tfs for sym, tfs in (native or {}).items() if sym in by_symbol})
+    bar_tfs = {b.timeframe for bars in data.values() for b in bars} or {1}
+    if len(bar_tfs) > 1:
+        raise ValueError(f"replay bars must share one timeframe, got {sorted(bar_tfs)}")
+    bar_tf = bar_tfs.pop()
+    built = {tf for aggs in view.aggs.values() for tf in aggs}
+    bad = sorted(tf for tf in built if tf < DAY_MIN and tf % bar_tf)
+    if bad:
+        raise ValueError(f"timeframes {bad} (minutes) cannot be built from {bar_tf}-minute bars")
     rules = BuyRules(p)
     runners = []
     for v in variants:
         book = VirtualBook(charges, p.virtual_slippage_ticks, on_closed=lambda t, i: None)
-        runners.append(VariantRunner(v, p, book, db, "replay", real=False))
+        role_timeframes = {role: str(tf) for role, tf in profile.roles.items()}
+        runners.append(VariantRunner(v, p, book, db, "replay", real=False,
+                                     profile=profile.name, timeframes=role_timeframes,
+                                     overnight=profile.overnight))
 
     by_minute: dict[datetime, list[Candle]] = defaultdict(list)
     for sym, bars in data.items():
         for b in bars:
             by_minute[b.start].append(b)
     prev_close: dict[int, float] = {}
-    days = sorted({t.date() for t in by_minute})
+    bar_len = timedelta(minutes=bar_tf)
+    days = sorted({t.date() for t in by_minute if trade_from is None or t.date() >= trade_from})
+    done_days = 0
     flattened: set[date] = set()
+    last_day: date | None = None
+    same_day = not profile.overnight
+    funnel: Counter = Counter()
+    passes: Counter = Counter()
+
+    def count(tok: int, ev: Evaluation) -> None:
+        _count_candle(tok, ev, view, runners[0], funnel, passes)
+
     for t in sorted(by_minute):
         bars = sorted(by_minute[t], key=lambda b: b.token)
+        day = t.date()
+        if on_progress and days and day > days[done_days]:
+            done_days += 1
+            on_progress(done_days, len(days))
+        trading = (trade_from is None or day >= trade_from) and day not in flattened
+        if same_day and last_day is not None and day != last_day and last_day not in flattened:
+            _close_all(runners, prev_close, view.now(), "SQUARE_OFF")  # bars stopped early that day
+        last_day = day
         # 1) buckets closed by a gap (no bar for their last minute) complete now
-        view._now = t
-        closed2: set[int] = set()
+        view.advance(t)
+        closed: set[int] = set()
         for b in bars:
-            for tf in (2, 5, 15):
-                for done in view.aggs[b.token][tf].open_bucket(b):
+            for tf, agg in view.aggs[b.token].items():
+                for done in agg.open_bucket(b):
                     view.series[b.token][tf].update(done)
-                    closed2.add(b.token) if tf == 2 else None
-        _close_2m(closed2, view, rules, runners)
-        # 2) intrabar evaluation: only data up to this bar's start is known
-        for b in bars:
-            if view.ready(b.token):
-                for r in runners:
-                    r.on_bar(b.token, b, prev_close.get(b.token, b.open), view)
+                    if tf == view.execution_tf:
+                        closed.add(b.token)
+        if trading:
+            _close_execution(closed, view, rules, runners, count)
+            # 2) intrabar evaluation: only data up to this bar's start is known
+            for b in bars:
+                if view.ready(b.token):
+                    for r in runners:
+                        r.on_bar(b.token, b, prev_close.get(b.token, b.open), view)
         # 3) the bar completes; candles ending with it become visible
-        view._now = t + timedelta(minutes=1)
-        closed2 = set()
+        view.advance(t + bar_len)
+        closed = set()
         for b in bars:
-            for tf in (2, 5, 15):
-                for done in view.aggs[b.token][tf].add(b):
+            for tf, agg in view.aggs[b.token].items():
+                for done in agg.add(b):
                     view.series[b.token][tf].update(done)
-                    if tf == 2:
-                        closed2.add(b.token)
+                    if tf == view.execution_tf:
+                        closed.add(b.token)
             prev_close[b.token] = b.close
-        _close_2m(closed2, view, rules, runners)
-        if view._now.time() >= square_off and view._now.date() not in flattened:
-            flattened.add(view._now.date())
-            for r in runners:
-                for st in list(r.stocks.values()):
-                    if st.phase == "IN_TRADE" and st.trade and not st.trade.exit_decision:
-                        st.trade.exit_decision = "SQUARE_OFF"
-                        r.exec.exit(st.token, "SQUARE_OFF", prev_close.get(st.token, st.trade.entry_price),
-                                    now=view._now)
-                    elif st.phase == "SETUP":
-                        r._end_setup(st, "EXPIRED", "SESSION_END")
-                    elif st.phase == "ENTRY_PENDING":
-                        r.exec.cancel_entry(st.token)
+        if not trading:
+            continue
+        _close_execution(closed, view, rules, runners, count)
+        # Flatten at the last bar boundary that is not after the square-off time.
+        if same_day and view.now() + bar_len > datetime.combine(day, square_off, IST):
+            flattened.add(day)
+            _close_all(runners, prev_close, view.now(), "SQUARE_OFF")
+    _close_all(runners, prev_close, view.now(), "END_OF_DATA")
     trades = [row for r in runners for row in r.closed]
-    split = days[int(len(days) * (1 - oos_fraction))] if days and 0 < oos_fraction < 1 else None
-    for row in trades:
-        row["sample"] = "OUT_OF_SAMPLE" if split and row["trading_date"] >= split.isoformat() else "IN_SAMPLE"
-        row["details"]["sample"] = row["sample"]
+    split = split_samples(trades, days, oos_fraction)
+    rejections = {}
     if db is not None:
         db.flush()
-    return ReplayResult(trades, split, days)
+        rejections = _not_traded(db, funnel["passed"])
+    if on_progress and days:
+        on_progress(len(days), len(days))
+    return ReplayResult(trades, split, days, funnel["passed"], rejections, funnel["checked"], dict(passes))
 
 
-def _close_2m(tokens: set[int], view: ReplayView, rules: BuyRules, runners: list[VariantRunner]) -> None:
+def _close_all(runners: list[VariantRunner], prev_close: dict[int, float], now: datetime, reason: str) -> None:
+    for r in runners:
+        for st in list(r.stocks.values()):
+            if st.phase == "IN_TRADE" and st.trade and (not st.trade.exit_decision or st.trade.exit_waiting):
+                st.trade.exit_decision = reason
+                r.exec.exit(st.token, reason, prev_close.get(st.token, st.trade.entry_price), now=now)
+            elif st.phase == "SETUP":
+                r._end_setup(st, "EXPIRED", "SESSION_END")
+            elif st.phase == "ENTRY_PENDING":
+                r.exec.cancel_entry(st.token)
+
+
+def _close_execution(tokens: set[int], view: ReplayView, rules: BuyRules, runners: list[VariantRunner],
+                     count: Callable[[int, Evaluation], None]) -> None:
     for tok in sorted(tokens):
         if not view.ready(tok):
             continue
-        ser = view.series[tok]
-        ev = rules.mandatory(ser[2].last(2), ser[5].last(2), ser[15].last(2))
+        ev = rules.mandatory(view.s(tok, 2, 2), view.s(tok, 5, 2), view.s(tok, 15, 2))
+        count(tok, ev)
         for r in runners:
             r.on_2m_close(tok, ev, view)
 
 
-def fetch_kite_minutes(kite, instruments: dict[str, Instrument], start: datetime, end: datetime) -> dict[str, list[Candle]]:
-    """1-minute history from Kite in 60-day chunks (Kite's limit for minute data)."""
-    import time as _t
-    out: dict[str, list[Candle]] = {}
-    for sym, inst in instruments.items():
-        bars: list[Candle] = []
-        cur = start
-        while cur < end:
-            nxt = min(end, cur + timedelta(days=59))
-            for r in kite.historical_data(inst.token, cur, nxt, "minute"):
-                bars.append(Candle(inst.token, 1, to_ist(r["date"]), float(r["open"]), float(r["high"]),
-                                   float(r["low"]), float(r["close"]), int(r.get("volume") or 0), True))
-            cur = nxt
-            _t.sleep(0.35)  # 3 requests/second limit
-        out[sym] = sorted({b.start: b for b in bars}.values(), key=lambda b: b.start)
-    return out
+def check_replayable(profile: TradingProfile) -> None:
+    """Every role needs Kite history."""
+    for role, tf in profile.roles.items():
+        if tf.minutes not in HISTORY_TIMEFRAMES:
+            raise ValueError(f"profile {profile.name}: Kite has no {tf} history for {role}")
+
+
+def fetch_kite_history(kite, instruments: dict[str, Instrument], first: date, last: date,
+                       profile: TradingProfile | str, p: StrategyParams, now: datetime,
+                       on_progress: Callable[[int, int], None] | None = None, min_interval_s: float = 0.35,
+                       ) -> tuple[dict[str, list[Candle]], dict[str, dict[int, list[Candle]]]]:
+    """``fetch_history`` for MTF_ADX_PULLBACK on ``profile``."""
+    if isinstance(profile, str):
+        profile = parse_profile(profile)
+    check_replayable(profile)
+    ip = p.indicators
+    need = {profile.execution.minutes: max(ip.min_candles_2m, ip.sma_slow),
+            profile.pullback.minutes: ip.min_candles_5m, profile.trend.minutes: ip.min_candles_15m}
+    return fetch_history(kite, instruments, first, last, need, now, on_progress, min_interval_s)
+
+
+def fetch_history(kite, instruments: dict[str, Instrument], first: date, last: date, need: dict[int, int],
+                  now: datetime, on_progress: Callable[[int, int], None] | None = None, min_interval_s: float = 0.35,
+                  ) -> tuple[dict[str, list[Candle]], dict[str, dict[int, list[Candle]]]]:
+    """History for replaying ``first`` to ``last`` (both included): the bars that
+    drive the replay, and each higher timeframe at its own Kite interval (with daily
+    or longer execution, the execution timeframe too). ``need``: timeframe in minutes
+    -> completed candles that must exist on ``first``. The shortest is the execution one."""
+    execution = min(need)
+    exec_candles = need[execution]
+    higher = {tf: n for tf, n in need.items() if tf != execution}
+    bar_tf, bar_warmup = (1 if execution == 2 else execution), (execution, exec_candles)
+    if execution >= DAY_MIN:
+        higher[execution] = exec_candles
+        bar_tf, bar_warmup = DAILY_EXECUTION_BARS, (execution, 1)  # only to have the forming candle complete
+    start = datetime.combine(first, time(0), IST)
+    end = min(now, datetime.combine(last + timedelta(days=1), time(0), IST))
+    loader = HistoricalLoader(kite, min_interval_s)
+
+    def load(inst: Instrument, tf: int, warm_tf: int, candles: int) -> list[Candle]:
+        return loader.load_range(inst, tf, start - timedelta(days=history_days(warm_tf, candles)), end, now)
+
+    bars: dict[str, list[Candle]] = {}
+    native: dict[str, dict[int, list[Candle]]] = {}
+    for i, (sym, inst) in enumerate(instruments.items(), 1):
+        bars[sym] = load(inst, bar_tf, *bar_warmup)
+        native[sym] = {tf: load(inst, tf, tf, n) for tf, n in higher.items()}
+        if on_progress:
+            on_progress(i, len(instruments))
+    return bars, native

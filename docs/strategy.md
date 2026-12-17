@@ -1,6 +1,6 @@
 # MTF_ADX_PULLBACK_V1
 
-BUY-only trend-pullback strategy for NSE cash equity, MIS product. The code is in `algotrade/strategies/mtf_adx/`. Direction-specific logic lives in `conditions.BuyRules` (sign = +1), so a `SellRules` can be added later without touching the state machine.
+BUY-only trend-pullback strategy for NSE cash equity. The rules below are written for the scalping profile: 2m, 5m and 15m stand for the EXECUTION, PULLBACK and TREND candles of whichever profile runs (see [timeframes.md](timeframes.md), which also covers entries with daily candles). The code is in `algotrade/strategies/mtf_adx/`. Direction-specific logic lives in `conditions.BuyRules` (sign = +1), so a `SellRules` can be added later without touching the state machine.
 
 All indicator values come from **completed** candles only. The forming candle is used only for live price, its open (to tell whether the trigger candle is green) and its volume (filter H).
 
@@ -44,6 +44,22 @@ During the **immediately following** 2m candle (the trigger candle), on live tic
 **Slippage guard:** the order carries a maximum price of trigger + min(`max_entry_slippage_ticks` (10) × tick, `max_entry_slippage_r` (0.3) × initial risk), rounded down to the tick. A decision price already beyond that is rejected as `ENTRY_TOO_EXTENDED`.
 
 The setup is **invalidated** (never reused) when any of these happens first: the price trades at or below the setup low (`SETUP_LOW_BREACHED`), the trigger candle closes without an entry (`NEXT_CANDLE_CLOSED_WITHOUT_ENTRY`), the trend fails at the crossing (`TREND_CONDITIONS_INVALID:<codes>`), data goes stale or has a gap (`STALE_DATA`, `DATA_GAP`), the window ends (`ENTRY_WINDOW_ENDED`), a risk/execution check refuses the order (`RISK_OR_EXECUTION:<reason>`), a position already exists (`POSITION_EXISTS`), or the stock is not allowed to trade for real (`STOCK_DISABLED`, `REVIEW_PENDING`, `TESTING_QUOTA_COMPLETE`). Any entry attempt consumes the setup, so a second crossing cannot create a second order.
+
+### Entry rule settings
+
+The defaults are the rules above. They can be changed for the whole strategy or per profile (`per_profile`, see [config.md](config.md)), and they apply to the real variant and every shadow variant of that profile:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `setup_valid_candles` | 1 | how many candles after the setup candle may trigger the entry. With intraday candles a setup also ends with the day. With daily candles these are trading days. |
+| `setup_low_invalidates` | true | `false`: the setup survives when the price reaches its low. The stop doesn't change. |
+| `first_entry` / `last_entry` | from the profile | entry window |
+
+- While a setup is waiting, newer setup candles of that stock are ignored.
+- After more than one candle, an expired setup is logged as `VALID_CANDLES_PASSED`.
+- `CLOSE_CONFIRMATION` and `CONFIRM_AND_RETEST` may confirm on any valid candle. That candle's low must always be above the setup low.
+- In replay with `setup_low_invalidates = false`, a bar that touches both the trigger and the stop counts as a loss.
+- Every trade stores the settings it was entered with (`details.entry_rules`), and every replay stores its own (`entry_rules` in `run.json`).
 
 ### CLOSE_CONFIRMATION (shadow E1)
 
@@ -116,10 +132,11 @@ Entry and exit variants change one dimension against the baseline (no Cartesian 
 
 ## 8. Journal
 
-`data/strategy.sqlite`:
-- `trades`: one row per completed trade (REAL, SHADOW or REPLAY), with entry/exit, initial and final stop, risk, gross/net P&L and R, charges, MFE/MAE, R milestones and the seconds to reach them, slippage, exit reason, and a `details` JSON with the setup and trigger candles, all indicator snapshots, mandatory and filter results, tick/spread data, stop history and latency.
+`data/strategy.sqlite` (shared with other strategies; `strategy_id` tells them apart):
+- `trades`: one row per completed trade (REAL, SHADOW or REPLAY), with direction, entry/exit, initial and final stop, risk, gross/net P&L and R, charges, MFE/MAE, R milestones and the seconds to reach them, slippage, exit reason, and a `details` JSON with the setup and trigger candles, all indicator snapshots, mandatory and filter results, tick/spread data, stop history and latency.
 - `setups`: every setup outcome per variant (`ENTERED`, `EXPIRED`, `INVALIDATED`, `REJECTED`, `NOT_FILLED`) with reason codes. Bearish candles that fail the mandatory conditions are logged once per stock and candle (variant `ALL`), capped at `max_rejection_log_per_day`.
 - `stocks`: per-stock lifecycle state.
+- `open_trades`: setups and trades of swing and long-term that are still open, so a restart can continue them.
 
 Exit reason codes: `STOP_LOSS`, `BREAKEVEN_STOP`, `PROFIT_LOCK_STOP`, `TARGET_3R`, `TARGET_4R`, `TARGET_5R`, `MOMENTUM_LOST`, `SQUARE_OFF`, `KILL_SWITCH`, `PROTECTIVE_STOP_FAILED`, `INVALID_RISK`, `REMOVED_FROM_WATCHLIST`.
 

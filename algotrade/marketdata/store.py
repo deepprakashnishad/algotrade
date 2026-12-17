@@ -7,8 +7,10 @@ from collections import deque
 from datetime import datetime, time
 
 from ..models import Candle, Instrument, Tick
-from .candles import BuildResult, CandleBuilder, GapEvent
+from .candles import BuildResult, CandleBuilder, GapEvent, candle_end
 from .health import FeedHealth
+
+SEED_FORMING_MIN = 15
 
 
 class MarketDataStore:
@@ -44,10 +46,12 @@ class MarketDataStore:
 
     # ---- history warm-up ------------------------------------------------
     def preload(self, token: int, timeframe: int, candles: list[Candle], now: datetime) -> int:
-        """Load historical candles. Candles still forming at ``now`` are dropped
-        (Kite returns the current partial candle), so only completed history is kept."""
+        """Load historical candles. Only completed ones become history. A candle still
+        forming at ``now`` is continued by the live ticks if it is 15 minutes or
+        longer; a shorter one may end before the feed starts, and gap recovery
+        fetches it."""
         dq = self._candles[(token, timeframe)]
-        done = sorted((c for c in candles if c.end <= now), key=lambda c: c.start)
+        done = sorted((c for c in candles if candle_end(c) <= now), key=lambda c: c.start)
         for c in done:
             c.complete = True
             if dq and c.start <= dq[-1].start:
@@ -55,6 +59,10 @@ class MarketDataStore:
             dq.append(c)
         if dq:
             self._builders[token][timeframe].seed(dq[-1])
+        if timeframe >= SEED_FORMING_MIN:
+            for c in candles:
+                if c.start <= now < candle_end(c):
+                    self._builders[token][timeframe].seed_forming(c)
         return len(done)
 
     def backfill(self, token: int, timeframe: int, candles: list[Candle], now: datetime) -> int:
@@ -66,7 +74,7 @@ class MarketDataStore:
         b = self._builders[token][timeframe]
         have = {c.start for c in dq}
         limit = b.forming.start if b.forming else None
-        add = [c for c in candles if c.end <= now and c.start not in have and (limit is None or c.start < limit)]
+        add = [c for c in candles if candle_end(c) <= now and c.start not in have and (limit is None or c.start < limit)]
         if not add:
             return 0
         for c in add:

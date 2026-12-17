@@ -84,7 +84,7 @@ class StrategyEngine:
 
     def on_data_gap(self, token: int, timeframe: int, missing: list) -> None:
         for s in self.strategies:
-            if token in s.tokens and s.name not in self.disabled:
+            if token in s.tokens and timeframe in s.timeframes and s.name not in self.disabled:
                 self._call(s, s.on_data_gap, self._ctx[s.name], token, timeframe, missing)
 
     def on_backfill(self, token: int) -> None:
@@ -119,8 +119,12 @@ class StrategyEngine:
                 continue
             if not s.in_window(now_t):
                 log.info("%s signal outside strategy window at %s: dropped", s.name, now_t)
+                self.on_dropped(sig)
                 continue
             self.on_signal(sig)
+
+    def on_dropped(self, sig: Signal) -> None:
+        """A returned signal was outside the strategy's entry window."""
 
     def _call(self, s: Strategy, fn, *args):
         try:

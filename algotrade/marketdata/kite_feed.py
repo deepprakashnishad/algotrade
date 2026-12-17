@@ -14,15 +14,75 @@ from typing import Callable
 
 from ..clock import Clock, to_ist
 from ..models import Candle, Instrument, Tick
-from .candles import resample
+from ..timeframes import DAY_MIN, MONTH_MIN, WEEK_MIN
+from .candles import SESSION_CLOSE, SESSION_OPEN, bucket_end, resample
 from .health import FeedState
 
 log = logging.getLogger("algotrade.feed")
 
-# Kite historical intervals. There is no 2-minute interval: build it from 1-minute.
-KITE_INTERVAL = {1: "minute", 3: "3minute", 5: "5minute", 15: "15minute", 30: "30minute"}
-# Max days per request for intraday intervals (Kite limits: minute=60 days, others more).
-MAX_DAYS = {1: 60, 3: 100, 5: 100, 15: 200, 30: 200}
+# Kite historical intervals by candle length in minutes, and the longest date range
+# one request may cover. Both checked against the live API on 2026-12-17: one day
+# over a limit is refused. There is no monthly interval: months are built from days.
+KITE_INTERVAL = {
+    1: "minute", 2: "2minute", 3: "3minute", 4: "4minute", 5: "5minute", 10: "10minute",
+    15: "15minute", 30: "30minute", 60: "60minute", 120: "2hour", 180: "3hour", 240: "4hour",
+    1440: "day", 10080: "week",
+}
+MAX_DAYS = {
+    1: 60, 2: 60, 3: 100, 4: 100, 5: 100, 10: 100, 15: 200, 30: 200,
+    60: 400, 120: 400, 180: 400, 240: 400, 1440: 2000, 10080: 2000,
+}
+HISTORY_TIMEFRAMES = frozenset(KITE_INTERVAL) | {MONTH_MIN}
+SESSION_MINUTES = 375
+
+
+def history_days(timeframe: int, candles: int) -> int:
+    """Calendar days of history that hold at least ``candles`` completed candles,
+    with room for weekends, holidays and today's unfinished candle."""
+    if timeframe == MONTH_MIN:
+        return candles * 31 + 31
+    if timeframe >= WEEK_MIN:
+        return candles * 7 + 14
+    per_session = 1 if timeframe >= DAY_MIN else -(-SESSION_MINUTES // timeframe)
+    sessions = -(-candles // per_session) + 1
+    return int(sessions * 1.6) + 5
+
+
+def fetch_candles(kite, inst: Instrument, timeframe: int, start: datetime, end: datetime, now: datetime,
+                  throttle=lambda: None, keep_forming: bool = False) -> list[Candle]:
+    """Completed candles between ``start`` and ``end`` at Kite's own interval for
+    ``timeframe``, split into requests that respect ``MAX_DAYS``. With
+    ``keep_forming`` the candle still forming at ``now`` is returned too, marked
+    incomplete."""
+    if timeframe not in HISTORY_TIMEFRAMES:
+        raise ValueError(f"Kite has no {timeframe}-minute historical interval; use one of {sorted(HISTORY_TIMEFRAMES)}")
+    start, end = to_ist(start), to_ist(end)
+    if timeframe == MONTH_MIN:
+        days = fetch_candles(kite, inst, DAY_MIN, start.replace(day=1, hour=0, minute=0, second=0, microsecond=0),
+                             end, now, throttle, keep_forming)
+        months = resample(days, MONTH_MIN)
+        for m in months:
+            m.complete = bucket_end(m.start, MONTH_MIN) <= now
+        return [m for m in months if m.complete or keep_forming]
+    step = MAX_DAYS[timeframe]
+    if timeframe == WEEK_MIN:  # Kite anchors weekly candles on the request's first day
+        start -= timedelta(days=start.weekday())
+        step -= step % 7
+    out: dict[datetime, Candle] = {}
+    cur = start
+    while cur < end:
+        nxt = min(end, cur + timedelta(days=step))
+        throttle()
+        for r in kite.historical_data(inst.token, cur, nxt, KITE_INTERVAL[timeframe]):
+            c = Candle(inst.token, timeframe, to_ist(r["date"]), float(r["open"]), float(r["high"]),
+                       float(r["low"]), float(r["close"]), int(r.get("volume") or 0), True)
+            if timeframe < DAY_MIN and not SESSION_OPEN <= c.start.time() < SESSION_CLOSE:
+                continue  # special evening sessions are not traded
+            c.complete = bucket_end(c.start, timeframe) <= now
+            if c.complete or keep_forming:
+                out[c.start] = c
+        cur = nxt
+    return [out[k] for k in sorted(out)]
 
 
 def tick_from_kite(d: dict, recv_ns: int) -> Tick | None:
@@ -107,21 +167,13 @@ class HistoricalLoader:
             _time.sleep(wait)
         self._last = _time.monotonic()
 
-    def load(self, inst: Instrument, timeframe: int, now: datetime, days: int) -> list[Candle]:
-        base_tf = 1 if timeframe == 2 else timeframe
-        days = min(days, MAX_DAYS[base_tf])
-        self._throttle()
-        rows = self.kite.historical_data(inst.token, now - timedelta(days=days), now, KITE_INTERVAL[base_tf])
-        candles = [
-            Candle(inst.token, base_tf, to_ist(r["date"]), float(r["open"]), float(r["high"]), float(r["low"]),
-                   float(r["close"]), int(r.get("volume") or 0), complete=True)
-            for r in rows
-        ]
-        for c in candles:
-            c.complete = c.end <= now
-        if timeframe == 2:
-            candles = [c for c in resample(candles, 2) if c.complete]
-        return candles
+    def load(self, inst: Instrument, timeframe: int, now: datetime, days: int,
+             keep_forming: bool = False) -> list[Candle]:
+        return self.load_range(inst, timeframe, now - timedelta(days=days), now, now, keep_forming)
+
+    def load_range(self, inst: Instrument, timeframe: int, start: datetime, end: datetime,
+                   now: datetime, keep_forming: bool = False) -> list[Candle]:
+        return fetch_candles(self.kite, inst, timeframe, start, end, now, self._throttle, keep_forming)
 
 
 class BackfillWorker:

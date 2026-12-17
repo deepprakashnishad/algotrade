@@ -6,7 +6,14 @@ import enum
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
+from .codec import saved
 
+# Zerodha products. MIS is intraday margin and must be flat the same day; CNC is
+# delivery and may be held overnight.
+MIS, CNC = "MIS", "CNC"
+
+
+@saved
 class Direction(str, enum.Enum):
     BULLISH = "BULLISH"
     BEARISH = "BEARISH"
@@ -16,6 +23,7 @@ class Direction(str, enum.Enum):
         return 1 if self is Direction.BULLISH else -1
 
 
+@saved
 class Side(str, enum.Enum):
     BUY = "BUY"
     SELL = "SELL"
@@ -29,6 +37,7 @@ class Side(str, enum.Enum):
         return Side.SELL if self is Side.BUY else Side.BUY
 
 
+@saved
 class InstrumentType(str, enum.Enum):
     EQ = "EQ"
     INDEX = "INDEX"  # tradable only via its derivatives
@@ -37,6 +46,7 @@ class InstrumentType(str, enum.Enum):
     FUT = "FUT"
 
 
+@saved
 @dataclass(frozen=True)
 class Instrument:
     token: int

@@ -3,8 +3,9 @@
 ## Hard rules
 
 - **Paper by default.** Live orders need `mode = "live"` **and** `ALGOTRADE_ALLOW_LIVE=I_ACCEPT_REAL_MONEY_RISK`. `KiteBroker` checks both on every order call, modify and cancel.
-- MIS only. No overnight positions, no averaging, no pyramiding, one position per stock and per traded instrument.
-- Square-off at 15:10 (`session.square_off`). It is confirmed against the **broker's** positions. If it can't be confirmed, CRITICAL alerts repeat. Config validation refuses any square-off later than 15:20, because Zerodha's own auto square-off for equity is 15:25 and charges ₹50 + GST.
+- Scalping and intraday use MIS and are never held overnight. Swing and long-term use CNC and may be, in paper mode only: live mode refuses to start with them. See [timeframes.md](timeframes.md).
+- No averaging, no pyramiding, one position per stock and per traded instrument.
+- Square-off of every MIS position at 15:10 (`session.square_off`). It is confirmed against the **broker's** positions. If it can't be confirmed, CRITICAL alerts repeat. Config validation refuses any square-off later than 15:20, because Zerodha's own auto square-off for equity is 15:25 and charges ₹50 + GST.
 - No new entries in an uncertain state: feed disconnected, stale or missing data, an order not acknowledged, a broker/app position mismatch, or the kill switch active.
 
 ## Limits (`[risk]`)
@@ -12,7 +13,7 @@
 | Limit | Default in example | Scope |
 |---|---|---|
 | `max_trades_per_day` | 20 | all stocks |
-| `max_daily_loss` | ₹500 | realized + open MTM, net of charges. Breach → kill switch, flatten everything, no entries for the day |
+| `max_daily_loss` | ₹500 | realized + open MTM, net of charges. Breach → kill switch, flatten everything including overnight positions, no entries for the day. An overnight position counts with today's change only. |
 | `max_open_positions` | 5 | simultaneous |
 | `max_total_exposure` | ₹50,000 | sum of open position values plus the new one |
 | `max_aggregate_risk` | ₹200 | sum of (entry − stop) × qty plus the new one |
@@ -36,6 +37,7 @@ Every real position gets a resting **SL order** at the broker as soon as its ent
 ## Restart and reconnect
 
 - **On startup:** today's risk state is loaded. Open MIS positions at the broker are adopted and exited (`STARTUP_RECOVERY`). An existing SL order with a matching symbol and side is **reused** as the exit order, never duplicated. Leftover app-tagged (`AT…`) entry orders are cancelled.
+- **Overnight positions** (paper) are resumed, not exited: the stop, target and trade state are restored and the stop order is placed again with the first price of the day. If the broker no longer has the shares, a CRITICAL alert says so and the position is dropped. CNC shares the app didn't buy are never touched.
 - **WebSocket disconnect:** entries stop at once and an alert is sent. Missed candles are backfilled from Kite history after reconnecting. Setups active during the gap are invalidated (`DATA_GAP`). Open positions remain protected by their broker SLs.
 - **Out-of-order ticks** (exchange time older than the last one seen) are dropped and counted. Stale instruments block entries for that stock.
 - **Reconciliation** runs every `reconcile_interval_s`. Unknown broker exposure blocks entries. Repeated mismatches raise CRITICAL alerts.

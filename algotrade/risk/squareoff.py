@@ -1,12 +1,14 @@
 """Mandatory square-off with confirmation.
 
 At the configured square-off time (validated to be before Zerodha's auto
-square-off), or when the kill switch trips:
+square-off) every MIS position is closed. Positions of an overnight profile
+(CNC) stay open. When the kill switch trips, those are closed as well.
 1. block new entries and cancel unfilled entry orders,
-2. place exits for every open position,
-3. poll the BROKER's positions until every MIS position is flat. Our own
-   bookkeeping is never taken as proof,
-4. any broker position we don't track is adopted and exited too,
+2. place exits for the positions concerned,
+3. poll the BROKER's positions until they are flat. Our own bookkeeping is
+   never taken as proof,
+4. any MIS position at the broker we don't track is adopted and exited too.
+   Unknown CNC positions are the owner's own shares and are never touched,
 5. if not confirmed flat by the deadline, raise CRITICAL alerts and keep
    alerting (and retrying) until it is.
 After confirmation it keeps watching, so a late fill can't leave a position open.
@@ -22,7 +24,7 @@ from ..alerts import Alert, Alerter, Level
 from ..clock import Clock, at
 from ..config import SessionConfig
 from ..execution.broker import Broker, BrokerError
-from ..models import BrokerPosition
+from ..models import CNC, MIS, BrokerPosition
 from .manager import RiskManager
 
 log = logging.getLogger("algotrade.squareoff")
@@ -55,17 +57,20 @@ class SquareOffManager:
         self._last_alert: datetime | None = None
         self.scheduled_done_day: str | None = None
         self.unconfirmed: list[BrokerPosition] = []
+        self.overnight_too = False  # also close positions that may be held overnight
+        self._day: str | None = None
 
     def square_off_at(self, now: datetime) -> datetime:
         return at(now.date(), self.session.square_off.strftime("%H:%M:%S"))
 
-    def start(self, reason: str) -> None:
+    def start(self, reason: str, overnight_too: bool = False) -> None:
         now = self.clock.now()
+        self.overnight_too = self.overnight_too or overnight_too
         log.warning("SQUARE-OFF started: %s", reason)
         self.reason = reason
         self.risk.block(f"square-off in progress ({reason})")
         self.engine.cancel_pending_entries()
-        self.engine.flatten_all(f"SQUAREOFF:{reason}")
+        self.engine.flatten_all(f"SQUAREOFF:{reason}", self.overnight_too)
         if self.phase in (Phase.IDLE, Phase.CONFIRMED):
             self.deadline = now + timedelta(seconds=self.session.square_off_confirm_timeout_s)
         self.phase = Phase.FLATTENING if self.phase is not Phase.FAILED else Phase.FAILED
@@ -75,6 +80,10 @@ class SquareOffManager:
     def on_timer(self) -> None:
         now = self.clock.now()
         today = now.date().isoformat()
+        if today != self._day:
+            self._day = today
+            if self.phase is Phase.CONFIRMED:  # yesterday's; today starts clean
+                self.phase, self.reason, self.overnight_too = Phase.IDLE, "", False
         if now >= self.square_off_at(now) and self.scheduled_done_day != today:
             self.scheduled_done_day = today
             self.start("scheduled intraday square-off")
@@ -92,14 +101,17 @@ class SquareOffManager:
         if broker_pos is None:
             open_pos = None
         else:
-            open_pos = [p for p in broker_pos if p.product == "MIS" and p.net_qty != 0]
+            held = self.engine.tracked_net(CNC) if self.overnight_too else {}
+            open_pos = [p for p in broker_pos if p.net_qty != 0 and (
+                p.product == MIS or (p.product == CNC and p.instrument.token in held))]
         if open_pos is not None:
             self.unconfirmed = open_pos
-        flat = open_pos == [] and not self.engine.has_live_orders()
+        flat = open_pos == [] and not self.engine.has_live_orders(None if self.overnight_too else MIS)
 
         if flat:
             if self.phase is not Phase.CONFIRMED:
-                self.alerter.send(Alert(Level.INFO, "Square-off confirmed: all MIS positions flat at broker",
+                self.alerter.send(Alert(Level.INFO, "Square-off confirmed: all "
+                                        f"{'' if self.overnight_too else 'MIS '}positions flat at broker",
                                         self.reason))
                 log.info("square-off confirmed flat")
             self.phase = Phase.CONFIRMED
@@ -115,8 +127,10 @@ class SquareOffManager:
 
         # Make sure everything the broker shows is being exited.
         if open_pos:
-            tracked = self.engine.tracked_net()
+            tracked = self.engine.tracked_net(MIS)
             for bp in open_pos:
+                if bp.product != MIS:
+                    continue
                 mine = tracked.get(bp.instrument.token, 0)
                 diff = bp.net_qty - mine
                 # Only adopt exposure the broker has *beyond* what we track, in the same
@@ -124,7 +138,7 @@ class SquareOffManager:
                 if diff != 0 and (diff > 0) == (bp.net_qty > 0) and abs(bp.net_qty) > abs(mine):
                     self.engine.adopt(BrokerPosition(bp.instrument, diff, bp.avg_price, bp.product),
                                       "found open at broker during square-off")
-        self.engine.flatten_all(f"SQUAREOFF:{self.reason}")
+        self.engine.flatten_all(f"SQUAREOFF:{self.reason}", self.overnight_too)
 
         if self.deadline and now >= self.deadline:
             if self.phase is not Phase.FAILED:

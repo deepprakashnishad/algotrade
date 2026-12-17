@@ -6,3 +6,5 @@ config.toml
 .env
 *.sqlite*
 .venv/
+frontend/node_modules/
+algotrade/web/

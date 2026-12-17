@@ -3,6 +3,8 @@
 Runs one REAL variant (V0 baseline, orders through the execution engine, which
 is the paper broker unless live trading is explicitly authorised) and any
 number of SHADOW variants (virtual fills only) on the same market data.
+
+The candles come from the trading profile: every instance runs one profile.
 """
 
 from __future__ import annotations
@@ -15,17 +17,16 @@ from ...clock import at
 from ...config import ChargesConfig
 from ...indicators import IndicatorSeries, Snapshot
 from ...models import Candle, Instrument, Tick
+from ...timeframes import DAY_MIN, ROLE_NAMES
 from ...strategy.base import Strategy, StrategyContext
 from . import STRATEGY_ID, STRATEGY_VERSION
 from .conditions import BuyRules
 from .core import VariantRunner
 from .executors import RealExecutor, VirtualBook
-from .params import REAL_VARIANT, parse_params, parse_variants
-from .persistence import StockProgress, StrategyDB
+from .params import REAL_VARIANT, parse_params, parse_variants, with_profile_window
+from ...journal import StockProgress, StrategyDB
 
 log = logging.getLogger("algotrade.strategy.mtf_adx")
-
-TIMEFRAMES = (2, 5, 15)
 
 
 class _View:
@@ -38,11 +39,14 @@ class _View:
         self.charges: ChargesConfig = strat.runtime.get("charges") or ChargesConfig()
 
     def s(self, token: int, tf: int, k: int | None = None) -> list[Snapshot]:
-        ser = self.strat.series[token][tf]
+        actual = self.strat.role_minutes(tf)
+        ser = self.strat.series[token].get(actual)
+        if ser is None:
+            return []
         return list(ser.snapshots) if k is None else ser.last(k)
 
     def forming2(self, token: int) -> Candle | None:
-        return self.ctx.forming(token, 2)
+        return self.ctx.forming(token, self.strat.execution_minutes)
 
     def instrument(self, token: int) -> Instrument:
         return self.ctx.instrument(token)
@@ -57,17 +61,27 @@ class _View:
         return self.ctx.last_tick(token)
 
 
+LEGACY_ROLES = {2: "EXECUTION", 5: "PULLBACK", 15: "TREND"}
+
+
 class MtfAdxPullbackStrategy(Strategy):
-    timeframes = TIMEFRAMES
+    roles = ROLE_NAMES
+    version = STRATEGY_VERSION
+    journal_id = STRATEGY_ID
+    own_journal = True
+    # one watchlist, journal and trade quota per stock, whatever the profile
+    shared_params = ("watchlist", "shadow_variants", "db_path", "default_quantity", "max_test_quantity",
+                     "trade_limit", "approve_increment")
     tick_based = True
 
     def __init__(self, name, tokens, params=None, windows=None):
         raw = dict(params or {})
+        selection = {k: raw.pop(k) for k in ("profile", "timeframe") if k in raw}
         self.watchlist_cfg = {w["symbol"]: w for w in raw.pop("watchlist", [])}
         variants_raw = raw.pop("shadow_variants", None)
         self.db_path = raw.pop("db_path", None)
-        super().__init__(name, tokens, {}, windows)
-        self.p = parse_params(raw)
+        super().__init__(name, tokens, selection, windows)
+        self.p = parse_params(with_profile_window(raw, self.profile))
         self.rules = BuyRules(self.p)
         self.shadow_cfg = parse_variants(variants_raw) if self.p.shadow_enabled else []
         self.runtime: dict = {}
@@ -82,6 +96,24 @@ class MtfAdxPullbackStrategy(Strategy):
         self._rejections_today: tuple[str, int] = ("", 0)
         self.view: _View | None = None
 
+    def role_minutes(self, legacy_role_tf: int) -> int:
+        return self.minutes(LEGACY_ROLES[legacy_role_tf])
+
+    @property
+    def execution_minutes(self) -> int:
+        return self.minutes("EXECUTION")
+
+    @property
+    def daily(self) -> bool:
+        """Daily or longer execution candles: they close after the market does."""
+        return self.execution_minutes >= DAY_MIN
+
+    @classmethod
+    def history_candles(cls, params: dict) -> dict[str, int]:
+        ip = parse_params({"indicators": params.get("indicators", {})}).indicators
+        return {"TREND": ip.min_candles_15m, "PULLBACK": ip.min_candles_5m,
+                "EXECUTION": max(ip.min_candles_2m, ip.sma_slow)}
+
     # ------------------------------------------------------------------ setup
     def configure_runtime(self, runtime: dict) -> None:
         self.runtime = runtime
@@ -93,7 +125,7 @@ class MtfAdxPullbackStrategy(Strategy):
 
     def _rebuild(self, ctx: StrategyContext, token: int) -> None:
         self.series[token] = {}
-        for tf in TIMEFRAMES:
+        for tf in self.timeframes:
             ser = self._new_series(tf)
             for c in ctx.candles(token, tf):
                 ser.update(c)
@@ -101,25 +133,68 @@ class MtfAdxPullbackStrategy(Strategy):
 
     def on_start(self, ctx: StrategyContext) -> None:
         run_mode = self.runtime.get("run_mode", "paper")
+        if run_mode == "live" and not self.profile.live_enabled:
+            raise ValueError(f"profile {self.profile.name} live execution is disabled")
         path = self.db_path or str(Path(self.runtime.get("data_dir", "./data")) / "strategy.sqlite")
         self.db = StrategyDB(path, run_mode)
         self.view = _View(self, ctx)
         for tok in self.tokens:
             self._rebuild(ctx, tok)
-        self.progress = self.db.load_stocks()
+        # One progress record per stock, shared by every profile instance on this
+        # database: otherwise each would count and save trades on its own copy.
+        self.progress = self.runtime.get("shared", {}).setdefault(("mtf_adx_progress", path), self.db.load_stocks())
         for tok in self.tokens:
             self._ensure_progress(ctx, tok)
+        role_timeframes = {role: str(tf) for role, tf in self.role_timeframes.items()}
+        profile_name = self.profile.name
         self.real = VariantRunner(REAL_VARIANT, self.p, RealExecutor(ctx), self.db, run_mode, real=True,
                                   progress=lambda t: self.progress[t], on_real_completed=self._completed,
-                                  strategy_id=STRATEGY_ID, version=STRATEGY_VERSION)
+                                  strategy_id=STRATEGY_ID, version=STRATEGY_VERSION,
+                                  profile=profile_name, timeframes=role_timeframes, overnight=self.overnight)
         self.runners = [self.real]
         for v in self.shadow_cfg:
             book = VirtualBook(self.view.charges, self.p.virtual_slippage_ticks, on_closed=lambda t, i: None)
             self.runners.append(VariantRunner(v, self.p, book, self.db, run_mode, real=False,
-                                              strategy_id=STRATEGY_ID, version=STRATEGY_VERSION))
+                                              strategy_id=STRATEGY_ID, version=STRATEGY_VERSION,
+                                              profile=profile_name, timeframes=role_timeframes,
+                                              overnight=self.overnight))
+        if self.overnight:
+            self._resume()
         not_ready = [ctx.instrument(t).tradingsymbol for t in self.tokens if not self.ready(t)]
         if not_ready:
             log.warning("indicators not warmed up yet for %s (signals wait until they are)", not_ready)
+
+    def _resume(self) -> None:
+        """Continue setups and trades saved by an earlier run."""
+        runners = {r.db_variant: r for r in self.runners}
+        for (variant, token), text in self.db.load_open(self.profile.name).items():
+            runner = runners.get(variant)
+            if runner is None or token not in self.series:
+                log.warning("%s: saved %s state of %s is not used: the variant or stock is not configured now",
+                            self.name, variant, token)
+                if variant != self.real.db_variant:  # a real position is still open in the engine
+                    self.db.save_open(self.profile.name, variant, token, None)
+                continue
+            try:
+                kept = runner.restore(token, text, self.view)
+            except (ValueError, KeyError, TypeError):
+                log.exception("%s: saved %s state of %s is unreadable", self.name, variant, token)
+                continue
+            log.info("%s: %s %s %s", self.name, variant, self.view.instrument(token).tradingsymbol,
+                     "resumed" if kept else "closed since the last run")
+        if self.daily:
+            for token in self.tokens:
+                self._catch_up(token)
+
+    def _catch_up(self, token: int) -> None:
+        if self.ready(token):
+            ev = self._evaluate(token)
+            for r in self.runners:
+                r.catch_up(token, ev, self.view)
+
+    def _evaluate(self, token: int):
+        s = self.view.s
+        return self.rules.mandatory(s(token, 2, 2), s(token, 5, 2), s(token, 15, 2))
 
     def _ensure_progress(self, ctx: StrategyContext, token: int) -> StockProgress:
         if token in self.progress:
@@ -154,20 +229,27 @@ class MtfAdxPullbackStrategy(Strategy):
 
     def ready(self, token: int) -> bool:
         ip = self.p.indicators
-        need = {2: ip.min_candles_2m, 5: ip.min_candles_5m, 15: ip.min_candles_15m}
+        need = {
+            self.role_minutes(2): ip.min_candles_2m,
+            self.role_minutes(5): ip.min_candles_5m,
+            self.role_minutes(15): ip.min_candles_15m,
+        }
         ser = self.series.get(token)
         if not ser:
             return False
         for tf, n in need.items():
+            if tf not in ser:
+                return False
             last = ser[tf].latest
             if ser[tf].count < n or last is None or last.adx is None:
                 return False
-        return ser[2].latest.sma200 is not None
+        execution = ser.get(self.execution_minutes)
+        return execution is not None and execution.latest is not None and execution.latest.sma200 is not None
 
     # ---------------------------------------------------------------- events
     def on_candle(self, ctx: StrategyContext, candle: Candle):
         ser = self.series.get(candle.token, {}).get(candle.timeframe)
-        if ser is not None and ser.update(candle) is not None and candle.timeframe == 2:
+        if ser is not None and ser.update(candle) is not None and candle.timeframe == self.execution_minutes:
             self._dirty.add(candle.token)
         return None
 
@@ -177,14 +259,13 @@ class MtfAdxPullbackStrategy(Strategy):
         for token in sorted(dirty):
             if not self.ready(token):
                 continue
-            ser = self.series[token]
-            ev = self.rules.mandatory(ser[2].last(2), ser[5].last(2), ser[15].last(2))
+            ev = self._evaluate(token)
             for r in self.runners:
                 r.stocks.setdefault(token, r.st(token)).degraded = self.degraded.get(token, "")
                 r.st(token).last_eval = {"ok": ev.ok, "conditions": ev.conditions, "values": ev.values}
                 r.on_2m_close(token, ev, self.view)
-            last = ser[2].latest
-            if last.bearish and not ev.ok and self.p.first_entry <= now.time() < self.p.last_entry:
+            last = self.series[token][self.execution_minutes].latest
+            if last.bearish and not ev.ok and (self.daily or self.p.first_entry <= now.time() < self.p.last_entry):
                 self._log_rejection(token, last, ev)
         self._session_end(now)
 
@@ -197,6 +278,8 @@ class MtfAdxPullbackStrategy(Strategy):
         return None
 
     def _session_end(self, now: datetime) -> None:
+        if self.overnight:
+            return
         sq = self.runtime.get("square_off", time(15, 10))
         day = now.date().isoformat()
         if now.time() >= sq and self._flattened_day != day:
@@ -236,7 +319,7 @@ class MtfAdxPullbackStrategy(Strategy):
         self._rejections_today = (day, n)
         if n <= self.p.max_rejection_log_per_day:
             self.db.record_setup("ALL", token, self.view.instrument(token).tradingsymbol, c.start, "REJECTED",
-                                 ev.failed, {"values": ev.values})
+                                 ev.failed, {"values": ev.values}, self.profile.name)
 
     # ------------------------------------------------------------- dashboard
     def on_command(self, ctx, command: str, args: dict):
@@ -275,7 +358,9 @@ class MtfAdxPullbackStrategy(Strategy):
             real = self.real.stocks.get(token) if self.real else None
             ltp = ctx.ltp(token)
             ser = self.series.get(token, {})
-            s2, s5, s15 = (ser[tf].last(2) if tf in ser else [] for tf in TIMEFRAMES)
+            s2 = ser[self.role_minutes(2)].last(2) if self.role_minutes(2) in ser else []
+            s5 = ser[self.role_minutes(5)].last(2) if self.role_minutes(5) in ser else []
+            s15 = ser[self.role_minutes(15)].last(2) if self.role_minutes(15) in ser else []
             setup = real.setup if real else None
             ev = real.last_eval if real else {}
             stocks.append({
@@ -286,10 +371,11 @@ class MtfAdxPullbackStrategy(Strategy):
                 "position": ctx.position(token).__dict__ if ctx.position(token) else None,
                 "trend_2m": _trend(s2), "momentum_2m": _mom(s2), "adx_5m": _adx_dir(s5), "bias_15m": _bias(s15),
                 "setup": None if setup is None else {
-                    "candle": setup.candle.start.strftime("%H:%M"), "state": setup.state,
+                    "candle": setup.candle.start.strftime("%d %b" if self.daily else "%H:%M"), "state": setup.state,
                     "trigger": setup.trigger, "stop": setup.stop,
                     "distance": round(ltp - setup.trigger, 2) if ltp else None},
                 "failed": [k for k, v in ev.get("conditions", {}).items() if not v],
+                "conditions": ev.get("conditions", {}),
                 "filters": real.last_filters if real else {},
             })
         shadow = {r.v.id: {"description": r.v.description, "open": sum(1 for s in r.stocks.values()
@@ -297,6 +383,7 @@ class MtfAdxPullbackStrategy(Strategy):
                            "setups": sum(1 for s in r.stocks.values() if s.phase == "SETUP")}
                   for r in self.runners if not r.real}
         return {"strategy": f"{STRATEGY_ID}_{STRATEGY_VERSION}", "run_mode": self.runtime.get("run_mode"),
+                "profile": self.profile.name, "timeframes": {role: str(tf) for role, tf in self.role_timeframes.items()},
                 "monitored": len(self.tokens),
                 "active_setups": sum(1 for s in (self.real.stocks.values() if self.real else []) if s.phase == "SETUP"),
                 "stocks": stocks, "shadow": shadow}

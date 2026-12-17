@@ -10,11 +10,14 @@ from typing import Iterable, Protocol
 
 from ..clock import Clock
 from ..marketdata.store import MarketDataStore
-from ..models import Candle, Direction, Instrument, Tick
+from ..models import MIS, Candle, Direction, Instrument, Tick
+from ..codec import saved
+from ..timeframes import Timeframe, TradingProfile, parse_profile
 from .options import EquityExecution, ExecutionSpec
 from .stops import StopSpec, Target
 
 
+@saved
 @dataclass(frozen=True)
 class Signal:
     strategy: str
@@ -32,6 +35,7 @@ class Signal:
     max_price: float | None = None  # reject/cap the entry beyond this price (max entry slippage)
     limit_price: float | None = None  # passive limit entry at this price (e.g. a retest)
     entry_timeout_s: float | None = None  # overrides execution.entry_timeout_s
+    product: str = MIS  # MIS: squared off today. CNC: may be held overnight.
     meta: dict = field(default_factory=dict, compare=False, hash=False)
 
     @property
@@ -58,6 +62,7 @@ class PositionView:
     pid: str = ""
     entry_filled: int = 0
     opened_at: datetime | None = None
+    product: str = MIS
 
 
 class ExecutionPort(Protocol):
@@ -86,11 +91,16 @@ class StrategyContext:
         self.trigger_ns = 0
 
     # market data (read-only)
-    def candles(self, token: int, timeframe: int, n: int | None = None, include_forming: bool = False) -> list[Candle]:
-        return self._store.candles(token, timeframe, n, include_forming)
+    # ``timeframe`` is a role ("TREND", "PULLBACK", "EXECUTION") or minutes
+    def candles(self, token: int, timeframe: int | str, n: int | None = None,
+                include_forming: bool = False) -> list[Candle]:
+        return self._store.candles(token, self._minutes(timeframe), n, include_forming)
 
-    def forming(self, token: int, timeframe: int) -> Candle | None:
-        return self._store.forming(token, timeframe)
+    def forming(self, token: int, timeframe: int | str) -> Candle | None:
+        return self._store.forming(token, self._minutes(timeframe))
+
+    def _minutes(self, timeframe: int | str) -> int:
+        return self._strategy.minutes(timeframe) if isinstance(timeframe, str) else timeframe
 
     def ltp(self, token: int) -> float | None:
         return self._store.ltp(token)
@@ -150,6 +160,7 @@ class StrategyContext:
             max_price=max_price,
             limit_price=limit_price,
             entry_timeout_s=entry_timeout_s,
+            product=self._strategy.product,
             meta=meta,
         )
 
@@ -160,23 +171,66 @@ SignalOut = Signal | Iterable[Signal] | None
 class Strategy(ABC):
     """Subclass and override ``on_candle`` and/or ``on_tick``.
 
-    - ``timeframes``: candle timeframes (minutes) delivered to ``on_candle``; only
-      *completed* candles are delivered. Use ``ctx.forming()`` to peek at the live one.
+    - ``roles``: the candles the strategy needs, as roles: ("TREND", "PULLBACK",
+      "EXECUTION"), some of them, or just one. The trading profile from the config
+      says which timeframe each role is, so the same strategy runs on any profile.
+      With a single role, ``timeframe`` in the config can replace the profile's
+      candle. Only *completed* candles reach ``on_candle``; compare
+      ``candle.timeframe`` with ``self.minutes("EXECUTION")``. Use
+      ``ctx.forming(token, "EXECUTION")`` to peek at the live one.
+    - ``history_candles``: completed candles each role needs before trading.
+    - ``version``: change it when the rules change. The journal stores it.
+    - ``shared_params``: parameters that must be the same on every profile.
+    - The profile also decides whether positions may be held overnight.
+    - ``timeframes``: the resulting candle lengths in minutes.
     - ``tick_based``: set True to receive ``on_tick`` for every tick on ``tokens``.
     - ``windows``: list of (start, end) times when this strategy may emit entries.
-      The global session window still applies on top.
+      The global session window still applies on top. Default: the profile's
+      first_entry and last_entry.
     """
 
+    roles: tuple[str, ...] = ()
     timeframes: tuple[int, ...] = ()
     tick_based: bool = False
+    shared_params: tuple[str, ...] = ()
+    version: str = "1"  # change it when the rules change: it is stored with every trade
+    journal_id: str = ""  # name in the journal; default: the name in the config
+    own_journal: bool = False  # True: writes its own journal rows and has its own replay
     default_execution: ExecutionSpec = EquityExecution()
 
     def __init__(self, name: str, tokens: list[int], params: dict | None = None,
                  windows: list[tuple[time, time]] | None = None):
         self.name = name
         self.tokens = list(tokens)
-        self.params = params or {}
+        self.params = dict(params or {})
+        chosen, timeframe = self.params.pop("profile", None), self.params.pop("timeframe", None)
+        if chosen is None and self.roles:
+            chosen = "scalping"
+        self.profile: TradingProfile | None = parse_profile(chosen) if isinstance(chosen, (str, dict)) else chosen
+        self.role_timeframes: dict[str, Timeframe] = {}
+        if self.roles:
+            self.role_timeframes = self.profile.validate().timeframes_for(self.roles, timeframe)
+            self.timeframes = tuple(sorted(tf.minutes for tf in self.role_timeframes.values()))
+            windows = windows or [(time.fromisoformat(self.profile.first_entry),
+                                   time.fromisoformat(self.profile.last_entry))]
         self.windows = windows or []
+
+    def minutes(self, role: str) -> int:
+        """Candle length of a role, the key used by candles and ``ctx``."""
+        return self.role_timeframes[role].minutes
+
+    @property
+    def overnight(self) -> bool:
+        return self.profile is not None and self.profile.overnight
+
+    @property
+    def product(self) -> str:
+        return self.profile.product if self.profile else MIS
+
+    @classmethod
+    def history_candles(cls, params: dict) -> dict[str, int]:
+        """Completed candles of history to load per role."""
+        return {role: 250 for role in cls.roles}
 
     def in_window(self, t: time) -> bool:
         return not self.windows or any(a <= t < b for a, b in self.windows)
@@ -214,4 +268,6 @@ class Strategy(ABC):
 
     def snapshot(self, ctx: StrategyContext) -> dict:
         """State for the dashboard (called on the event loop thread)."""
-        return {}
+        return {"strategy": self.name, "profile": self.profile.name if self.profile else "",
+                "timeframes": {role: str(tf) for role, tf in self.role_timeframes.items()},
+                "monitored": len(self.tokens), "active_setups": 0, "stocks": [], "shadow": {}}

@@ -19,18 +19,23 @@ from pathlib import Path
 
 from .alerts import Alert, Alerter, CompositeAlerter, Level, LogAlerter, TelegramAlerter
 from .clock import Clock, SystemClock
-from .config import AppConfig, InstrumentConfig
+from .config import AppConfig, ConfigError, InstrumentConfig
 from .execution.broker import Broker, BrokerError
 from .execution.engine import ExecutionEngine, ManagedPosition
 from .execution.paper import PaperBroker
+from .journal import StrategyDB, trade_row
 from .marketdata.health import FeedHealth, FeedState
+from .marketdata.kite_feed import HISTORY_TIMEFRAMES, history_days
 from .marketdata.store import MarketDataStore
-from .models import BrokerPosition, Instrument, Tick
+from .models import CNC, MIS, BrokerPosition, Instrument, Tick
 from .risk.manager import RiskManager
 from .risk.squareoff import Phase, SquareOffManager
 from .risk.store import RiskStore
 from .strategy.engine import StrategyEngine, load_strategy_class
+from .strategy.instances import instances
 from .strategy.options import OptionChain
+from .strategy.stops import PriceRef
+from .timeframes import DAY_MIN
 
 log = logging.getLogger("algotrade.app")
 
@@ -61,10 +66,11 @@ class _Backfill:
 class _Recording:
     """Alerter wrapper that keeps recent alerts for the dashboard."""
 
-    def __init__(self, inner: Alerter, sink: deque):
-        self.inner, self.sink = inner, sink
+    def __init__(self, inner: Alerter, sink: deque, clock: Clock):
+        self.inner, self.sink, self.clock = inner, sink, clock
 
     def send(self, alert: Alert) -> None:
+        alert.at = alert.at or self.clock.now()
         self.sink.append(alert)
         self.inner.send(alert)
 
@@ -74,14 +80,17 @@ class TradingApp:
 
     def __init__(self, cfg: AppConfig, clock: Clock, store: MarketDataStore, broker: Broker, risk: RiskManager,
                  alerter: Alerter, chain: OptionChain | None = None,
-                 instrument_cfg: dict[int, InstrumentConfig] | None = None, subscribe=None):
+                 instrument_cfg: dict[int, InstrumentConfig] | None = None, subscribe=None,
+                 journal: StrategyDB | None = None):
         self.cfg = cfg
+        self.journal = journal  # trades of strategies that don't write their own rows
+        self._strategy_ids: dict[str, str] = {}  # instance name -> name in the config
         self.clock = clock
         self.store = store
         self.broker = broker
         self.risk = risk
         self.recent_alerts: deque = deque(maxlen=50)
-        alerter = _Recording(alerter, self.recent_alerts)
+        alerter = _Recording(alerter, self.recent_alerts, clock)
         self.alerter = alerter
         self.paper = broker if isinstance(broker, PaperBroker) else None
         self._subscribe_feed = subscribe or (lambda tokens: None)
@@ -99,13 +108,16 @@ class TradingApp:
         self.latest_snapshot: dict = {}
         self._next_snapshot = 0
         self._was_connected = False
+        self._orders_expired = None  # day on which the paper broker's day orders were cancelled
+        self._shared: dict = {}  # state shared by strategy instances (see add_strategy)
 
-    def add_strategy(self, strategy) -> None:
+    def add_strategy(self, strategy, strategy_id: str | None = None) -> None:
+        self._strategy_ids[strategy.name] = strategy_id or strategy.name
         s = self.cfg.session
         strategy.configure_runtime({
             "run_mode": self.cfg.mode, "data_dir": self.cfg.data_dir, "charges": self.cfg.charges,
             "session_open": s.market_open.strftime("%H:%M"), "square_off": s.square_off,
-            "last_entry": s.last_entry,
+            "last_entry": s.last_entry, "shared": self._shared,
         })
         self.strategies.add(strategy)
 
@@ -143,7 +155,29 @@ class TradingApp:
         if rec is None:
             self.strategies.notify_closed(pos.strategy, pos.underlying.token, 0.0, "ENTRY_NOT_FILLED", None)
         else:
+            self._journal(pos, rec)
             self.strategies.notify_closed(pos.strategy, pos.underlying.token, rec.net_pnl, pos.exit_reason, rec)
+
+    def _journal(self, pos: ManagedPosition, rec) -> None:
+        s = self.strategies.get(pos.strategy)
+        if self.journal is None or pos.signal is None or (s is not None and s.own_journal):
+            return
+        # A position can outlive its strategy in the config: it is still journalled, by name.
+        same_price = pos.tracker_ref is PriceRef.TRADED or pos.traded.token == pos.underlying.token
+        pos.saw(rec.entry_price)
+        pos.saw(rec.exit_price)
+        try:
+            self.journal.journal_trade(trade_row(
+                rec, trade_id=f"{pos.strategy}-{rec.exit_time:%Y%m%d%H%M%S}-{pos.pid}-{self.cfg.mode}",
+                strategy_id=self._strategy_ids.get(pos.strategy, pos.strategy.split(":")[0]),
+                version=s.version if s else "", profile=s.profile.name if s and s.profile else "",
+                timeframes={r: str(tf) for r, tf in s.role_timeframes.items()} if s else {},
+                mode="REAL", run_mode=self.cfg.mode, token=pos.traded.token, symbol=pos.traded.tradingsymbol,
+                signal=pos.signal, decision_price=pos.signal_traded_price,
+                initial_stop=rec.meta.get("initial_stop") if same_price else None, high=pos.high, low=pos.low))
+        except Exception as exc:  # the position is closed: a journal problem must not stop trading
+            log.exception("trade %s was not journalled", pos.pid)
+            self.alerter.send(Alert(Level.WARNING, f"Trade {pos.pid} is missing from the journal", repr(exc)))
 
     # ---- producers (thread-safe) -----------------------------------------
     def post_ticks(self, ticks: list[Tick]) -> None:
@@ -169,20 +203,29 @@ class TradingApp:
         now = self.clock.now()
         for token in tokens or list(self.store.instruments):
             for tf in self.store.timeframes(token):
+                if tf >= DAY_MIN:
+                    continue  # loaded at every start; a gap in the feed doesn't lose a whole day
                 last = self.store.candles(token, tf, n=1)
                 since = last[-1].start if last else None
                 self.backfill_provider(token, tf, since, now)
 
     # ---- startup ----------------------------------------------------------
     def startup_checks(self) -> None:
-        """Adopt and exit positions left open by a previous run; align risk counters."""
+        """Resume positions held overnight, adopt and exit MIS positions left open by a
+        previous run, align risk counters."""
+        saved = self.engine.load_saved()
+        if self.paper:
+            for pos in saved:
+                self.paper.restore_position(pos.traded, pos.open_qty * pos.side.sign, pos.entry_avg)
         try:
-            open_pos = [p for p in self.broker.positions() if p.product == "MIS" and p.net_qty != 0]
-            realized = sum(p.realised_pnl for p in self.broker.positions() if p.product == "MIS")
+            at_broker = self.broker.positions()
+            open_pos = [p for p in at_broker if p.product == MIS and p.net_qty != 0]
+            realized = sum(p.realised_pnl for p in at_broker if p.product == MIS)
         except BrokerError as exc:
             self.alerter.send(Alert(Level.CRITICAL, "Cannot read positions at startup", str(exc)))
             self.risk.block("startup position check failed")
             return
+        self._resume(saved, at_broker)
         if hasattr(self.broker, "today_entry_count"):
             try:
                 self.risk.reconcile_with_broker(self.broker.today_entry_count(), realized)
@@ -213,6 +256,23 @@ class TradingApp:
                 except BrokerError as exc:
                     self.alerter.send(Alert(Level.CRITICAL, f"Cannot cancel leftover order {o.order_id}", str(exc)))
         self.strategies.start()
+
+    def _resume(self, saved: list[ManagedPosition], at_broker: list[BrokerPosition]) -> None:
+        held = {p.instrument.token: p.net_qty for p in at_broker if p.product == CNC}
+        for pos in saved:
+            sym, want, have = pos.traded.tradingsymbol, pos.open_qty, held.get(pos.traded.token, 0)
+            if have < want:
+                self.engine.forget_saved(pos)
+                self.alerter.send(Alert(Level.CRITICAL, f"{sym} is no longer held as expected",
+                                        f"saved {want}, broker has {have}. AlgoTrade stops managing it; check it in Kite."))
+                continue
+            self.engine.resume(pos)
+            stop = f"{pos.tracker.stop:.2f}" if pos.tracker else "none"
+            self.alerter.send(Alert(Level.INFO, f"Resumed overnight position {sym}",
+                                    f"{want} @ {pos.entry_avg:.2f}, stop {stop}"))
+            if self.strategies.get(pos.strategy) is None:
+                self.alerter.send(Alert(Level.WARNING, f"{sym} is held for {pos.strategy}, which is not running",
+                                        "Its stop and target stay active, but the strategy's own exits don't."))
 
     # ---- loop -------------------------------------------------------------
     def run_forever(self) -> None:
@@ -286,6 +346,9 @@ class TradingApp:
         now = self.clock.now()
         mono = self.clock.monotonic_ns()
         self.risk.ensure_day()
+        if self.paper and now.time() >= self.cfg.session.market_close and self._orders_expired != now.date():
+            self._orders_expired = now.date()
+            self.paper.end_of_day()
         candles, _ = self.store.close_due(now)
         for c in candles:
             self.strategies.on_candle(c, mono)
@@ -297,7 +360,7 @@ class TradingApp:
         self.risk.update_unrealized(self.engine.unrealized())
         if (self.risk.state.kill and self.cfg.risk.square_off_on_daily_loss
                 and self.squareoff.phase is Phase.IDLE and self.engine.active()):
-            self.squareoff.start(f"kill switch: {self.risk.state.kill_reason}")
+            self.squareoff.start(f"kill switch: {self.risk.state.kill_reason}", overnight_too=True)
         self.squareoff.on_timer()
         if mono >= self._next_poll:
             self.engine.poll_orders()
@@ -344,21 +407,24 @@ class TradingApp:
         self._stale_alerted = stale
 
     def reconcile(self) -> None:
-        """Compare broker MIS positions with ours. A mismatch that persists across
-        two checks blocks entries and is exited (exposure we don't know about)."""
+        """Compare broker positions with ours. A mismatch that persists across two
+        checks blocks entries, and unknown MIS exposure is exited. CNC is compared
+        only for stocks we hold overnight: the rest are the owner's own shares."""
         if self.squareoff.phase is not Phase.IDLE:
             return  # square-off does its own, stricter reconciliation
         try:
-            broker_pos = [p for p in self.broker.positions() if p.product == "MIS"]
+            broker_pos = self.broker.positions()
         except BrokerError as exc:
             log.warning("reconcile: positions unavailable: %s", exc)
             return
         mine = self.engine.tracked_net()
-        theirs = {p.instrument.token: p for p in broker_pos if p.net_qty}
+        held = self.engine.tracked_net(CNC)  # one position per stock, so one product per token
+        theirs = {p.instrument.token: p for p in broker_pos
+                  if p.net_qty and p.product == (CNC if p.instrument.token in held else MIS)}
         tokens = set(mine) | set(theirs)
         diffs = {t: (theirs[t].net_qty if t in theirs else 0) - mine.get(t, 0) for t in tokens}
         diffs = {t: d for t, d in diffs.items() if d}
-        if not diffs or self.engine.has_live_orders():
+        if not diffs or self.engine.has_live_orders(MIS):
             if not diffs:
                 self._mismatch_strikes = 0
                 if self.risk.block_reason == "broker position mismatch":
@@ -371,10 +437,11 @@ class TradingApp:
         detail = ", ".join(f"{self.store.instruments.get(t).tradingsymbol if t in self.store.instruments else t}: "
                            f"broker {theirs[t].net_qty if t in theirs else 0} vs app {mine.get(t, 0)}"
                            for t in diffs)
-        self.alerter.send(Alert(Level.CRITICAL, "Broker position mismatch: entries blocked", detail))
+        if self._mismatch_strikes % 20 == 2:
+            self.alerter.send(Alert(Level.CRITICAL, "Broker position mismatch: entries blocked", detail))
         for t, d in diffs.items():
             bp = theirs.get(t)
-            if bp and (d > 0) == (bp.net_qty > 0) and abs(bp.net_qty) > abs(mine.get(t, 0)):
+            if bp and bp.product == MIS and (d > 0) == (bp.net_qty > 0) and abs(bp.net_qty) > abs(mine.get(t, 0)):
                 pos = self.engine.adopt(BrokerPosition(bp.instrument, d, bp.avg_price, bp.product),
                                         "unknown exposure at broker")
                 self.engine.begin_exit(pos, "RECONCILE_UNKNOWN_EXPOSURE")
@@ -382,8 +449,8 @@ class TradingApp:
     def snapshot(self) -> dict:
         snap = self.status()
         snap["strategies"] = self.strategies.snapshots()
-        snap["alerts"] = [{"level": a.level.value, "title": a.title, "detail": a.detail}
-                          for a in getattr(self, "recent_alerts", [])][-20:]
+        snap["alerts"] = [{"level": a.level.value, "title": a.title, "detail": a.detail,
+                           "at": a.at.isoformat(timespec="seconds") if a.at else None} for a in self.recent_alerts]
         return snap
 
     def status(self) -> dict:
@@ -398,6 +465,7 @@ class TradingApp:
             "kill_switch": st.kill_reason if st.kill else None,
             "entries_blocked": self.risk.block_reason,
             "square_off": self.squareoff.phase.value,
+            "square_off_at": self.squareoff.square_off_at(self.clock.now()).isoformat(timespec="seconds"),
             "open_positions": [(p.pid, p.traded.tradingsymbol, p.open_qty, p.state.value) for p in self.engine.active()],
             "latency": self.engine.latency.summary(),
         }
@@ -440,6 +508,52 @@ def strategy_symbols(cfg: AppConfig, sc: dict) -> list[str]:
     return [x for x in syms if x not in ch["removed"]]
 
 
+def journal_path(cfg: AppConfig) -> Path:
+    """One journal for every strategy: ``<data_dir>/strategy.sqlite``, or the ``db_path``
+    set for a strategy that keeps its own."""
+    own = next((sc["params"]["db_path"] for sc in cfg.strategies if sc.get("params", {}).get("db_path")), None)
+    return Path(own) if own else Path(cfg.data_dir) / "strategy.sqlite"
+
+
+@dataclass
+class StrategyPlan:
+    entry: dict  # the [[strategies]] table
+    klass: type
+    instances: list
+
+    @property
+    def timeframes(self) -> list[int]:
+        return sorted({tf.minutes for i in self.instances for tf in i.timeframes.values()})
+
+    def history(self) -> dict[int, int]:
+        """Candle length -> completed candles needed."""
+        out: dict[int, int] = {}
+        for inst in self.instances:
+            need = self.klass.history_candles(inst.params)
+            for role, tf in inst.timeframes.items():
+                out[tf.minutes] = max(out.get(tf.minutes, 0), need[role])
+        return out
+
+
+def plan_strategies(cfg: AppConfig) -> list[StrategyPlan]:
+    """Every strategy instance the config asks for, checked before anything starts."""
+    plans = []
+    for sc in cfg.strategies:
+        klass = load_strategy_class(sc["class"])
+        try:
+            plan = StrategyPlan(sc, klass, instances(sc, klass, cfg.trading_profiles))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        for inst in plan.instances:
+            if cfg.is_live and not inst.profile.live_enabled:
+                raise ConfigError(f"{inst.name}: live trading is not available for profile {inst.profile.name}")
+            for role, tf in inst.timeframes.items():
+                if tf.minutes not in HISTORY_TIMEFRAMES:
+                    raise ConfigError(f"{inst.name}: Kite has no {tf} history for {role}")
+        plans.append(plan)
+    return plans
+
+
 def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     from datetime import time as dtime
 
@@ -448,6 +562,10 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     from .execution.kite_broker import KiteBroker, instrument_from_kite
     from .marketdata.kite_feed import BackfillWorker, HistoricalLoader, KiteFeed
 
+    try:
+        plans = plan_strategies(cfg)
+    except ConfigError as exc:
+        raise SystemExit(str(exc)) from None
     api_key = os.environ.get(cfg.kite_api_key_env)
     if not api_key:
         raise SystemExit(f"Set {cfg.kite_api_key_env}")
@@ -461,19 +579,25 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     clock = SystemClock()
     alerter = build_alerter(cfg)
     health = FeedHealth(stale_after_s=cfg.risk.stale_tick_seconds)
-    store = MarketDataStore(health, cfg.candle_history, cfg.session.market_open, cfg.session.market_close)
+    need: dict[int, int] = {}  # timeframe -> completed candles the strategies need
+    for plan in plans:
+        for tf, n in plan.history().items():
+            need[tf] = max(need.get(tf, 0), n)
+    store = MarketDataStore(health, max([cfg.candle_history, *need.values()]), cfg.session.market_open, cfg.session.market_close)
 
-    # Strategy watchlists become instruments automatically (2/5/15-minute candles).
+    # Strategy watchlists subscribe to the union of profile role timeframes.
     inst_cfgs = list(cfg.instruments)
     have = {ic.symbol for ic in inst_cfgs}
-    for sc in cfg.strategies:
-        for sym in strategy_symbols(cfg, sc):
+
+    for plan in plans:
+        role_timeframes = plan.timeframes
+        for sym in strategy_symbols(cfg, plan.entry):
             if sym not in have:
-                inst_cfgs.append(InstrumentConfig(sym, timeframes=[2, 5, 15], quantity=1))
+                inst_cfgs.append(InstrumentConfig(sym, timeframes=role_timeframes, quantity=1))
                 have.add(sym)
             else:
                 ic = next(i for i in inst_cfgs if i.symbol == sym)
-                ic.timeframes = sorted(set(ic.timeframes) | {2, 5, 15})
+                ic.timeframes = sorted(set(ic.timeframes) | set(role_timeframes))
 
     # Kite instrument master: validates every symbol
     exchanges = {ic.symbol.split(":")[0] for ic in inst_cfgs} | {ic.options_exchange for ic in inst_cfgs if ic.options_name}
@@ -500,13 +624,13 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
 
     feed_ref: dict = {}
     app = TradingApp(cfg, clock, store, broker, risk, alerter, chain,
-                     subscribe=lambda toks: feed_ref["f"].subscribe(toks))
+                     subscribe=lambda toks: feed_ref["f"].subscribe(toks),
+                     journal=StrategyDB(journal_path(cfg), cfg.mode))
     feed = KiteFeed(api_key, access_token, clock, app.post_ticks, app.post_feed_state,
                     broker.on_kite_order_update if isinstance(broker, KiteBroker) else None)
     feed_ref["f"] = feed
 
     loader = HistoricalLoader(kite)
-    now = clock.now()
     icfg: dict[int, InstrumentConfig] = {}
     sym_to_token: dict[str, int] = {}
 
@@ -515,7 +639,9 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
         icfg[inst.token] = ic
         sym_to_token[ic.symbol] = inst.token
         for tf in ic.timeframes:
-            n = store.preload(inst.token, tf, loader.load(inst, tf, clock.now(), cfg.warmup_days), clock.now())
+            days = max(cfg.warmup_days, history_days(tf, need[tf]) if tf in need else 0)
+            now = clock.now()
+            n = store.preload(inst.token, tf, loader.load(inst, tf, now, days, keep_forming=True), now)
             log.info("warm-up %s %sm: %d candles", ic.symbol, tf, n)
 
     for ic in inst_cfgs:
@@ -524,11 +650,12 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     app.backfill_provider = BackfillWorker(loader, {t: store.instruments[t] for t in store.instruments}, clock,
                                            app.post_backfill)
 
-    for sc in cfg.strategies:
-        klass = load_strategy_class(sc["class"])
+    for plan in plans:
+        sc = plan.entry
         tokens = [sym_to_token[s] for s in strategy_symbols(cfg, sc)]
         windows = [(dtime.fromisoformat(a), dtime.fromisoformat(b)) for a, b in sc.get("windows", [])]
-        app.add_strategy(klass(sc["name"], tokens, sc.get("params", {}), windows))
+        for inst in plan.instances:
+            app.add_strategy(plan.klass(inst.name, tokens, inst.params, windows), sc["name"])
 
     # Dashboard watchlist controls (run on the event loop thread)
     def add_symbol(symbol: str) -> dict:
@@ -539,7 +666,8 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
         if inst is None or inst.exchange != "NSE" or inst.instrument_type.value != "EQ":
             raise ValueError(f"{symbol} is not an NSE equity in the Kite instrument master")
         if symbol not in sym_to_token:
-            warm(inst, InstrumentConfig(symbol, timeframes=[2, 5, 15], quantity=1))
+            role_timeframes = sorted(need)
+            warm(inst, InstrumentConfig(symbol, timeframes=role_timeframes, quantity=1))
             app.backfill_provider.instruments[inst.token] = inst
             feed.subscribe([inst.token])
         for s in app.strategies.strategies:
@@ -572,21 +700,21 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     return app, feed
 
 
-def run(cfg: AppConfig) -> None:
+def run(cfg: AppConfig, config_path: str = "config.toml") -> None:
     today = SystemClock().now().date()
     if today.isoformat() in cfg.session.holidays or today.weekday() >= 5:
         raise SystemExit(f"{today} is not a trading day (weekend or configured exchange holiday).")
+    if cfg.dashboard_port:
+        from .dashboard import check_port
+        check_port(cfg.dashboard_port)  # before anything trades
     app, feed = build_kite_app(cfg)
     log.info("Starting in %s mode", cfg.mode.upper())
     app.startup_checks()
     feed.start()
     dash = None
     if cfg.dashboard_port and app.strategies.strategies:
-        from .dashboard import Dashboard
-        s = app.strategies.strategies[0]
-        db_path = getattr(s, "db", None).path if getattr(s, "db", None) else str(Path(cfg.data_dir) / "strategy.sqlite")
-        dash = Dashboard(app, s.name, db_path, cfg.mode, port=cfg.dashboard_port,
-                         add_symbol=getattr(app, "add_symbol", None), remove_symbol=getattr(app, "remove_symbol", None))
+        from .dashboard import build_dashboard
+        dash = build_dashboard(app, cfg, config_path)
         dash.start()
         log.info("Dashboard: %s", dash.url)
     try:
@@ -594,8 +722,12 @@ def run(cfg: AppConfig) -> None:
     except KeyboardInterrupt:
         open_pos = app.status()["open_positions"]
         if open_pos:
-            app.alerter.send(Alert(Level.CRITICAL, "AlgoTrade stopped with open positions",
-                                   f"{open_pos}. Broker-side protective stops stay active; close or watch them in Kite."))
+            held = [p.traded.tradingsymbol for p in app.engine.active() if p.overnight]
+            app.alerter.send(Alert(
+                Level.CRITICAL, "AlgoTrade stopped with open positions",
+                f"{open_pos}. " + ("Broker-side protective stops stay active; close or watch them in Kite."
+                                   if cfg.is_live else "Paper stops only work while the app runs.")
+                + (f" Held overnight and resumed at the next start: {', '.join(held)}." if held else "")))
         else:
             log.info("Stopped. No open positions.")
     finally:
@@ -605,4 +737,5 @@ def run(cfg: AppConfig) -> None:
         for s in app.strategies.strategies:
             if getattr(s, "db", None):
                 s.db.close()
+        app.journal.close()
         app.risk.store.close()

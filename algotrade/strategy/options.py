@@ -11,14 +11,17 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 
+from ..codec import saved
 from ..models import Direction, Instrument, InstrumentType
 
 
+@saved
 @dataclass(frozen=True)
 class EquityExecution:
-    """Trade the signal instrument itself (MIS). Bearish = intraday short sell."""
+    """Trade the signal instrument itself. Bearish = intraday short sell (MIS only)."""
 
 
+@saved
 @dataclass(frozen=True)
 class OptionExecution:
     """Trade an option on the signal's underlying.

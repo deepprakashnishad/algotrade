@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from ...codec import saved
 from ...indicators import Snapshot
 from .params import StrategyParams
 
@@ -27,6 +28,7 @@ def _ready(*snaps: Snapshot | None, attrs=("adx", "plus_di", "minus_di")) -> boo
     return all(s is not None and all(getattr(s, a) is not None for a in attrs) for s in snaps)
 
 
+@saved
 @dataclass
 class Evaluation:
     """Mandatory-condition result at one decision time."""

@@ -27,6 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
+from .codec import saved
 from .models import Candle
 
 
@@ -116,6 +117,7 @@ class SessionVWAP:
         return self._pv / self._v if self._v > 0 else None
 
 
+@saved
 @dataclass(frozen=True)
 class Snapshot:
     """Indicator values as of the close of one completed candle."""

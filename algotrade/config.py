@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import tomllib
 from dataclasses import dataclass, field, fields
-from datetime import time
+from datetime import datetime, time
 from pathlib import Path
 
-SUPPORTED_TIMEFRAMES = (1, 2, 3, 5, 15, 30)
+from .timeframes import DEFAULT_PROFILES, parse_profile
+
+SUPPORTED_TIMEFRAMES = (1, 2, 3, 5, 15, 30, 60)
 
 # Zerodha's own MIS auto square-off (support.zerodha.com, checked Dec 2026):
 # equity 15:25, F&O 15:26. We must be flat well before these.
@@ -47,6 +49,11 @@ class SessionConfig:
     # Exchange holidays (YYYY-MM-DD). Fill from NSE's official circular each year;
     # the app refuses to start a trading session on these dates.
     holidays: list = field(default_factory=list)
+
+    def is_open(self, now: datetime) -> bool:
+        """Is the exchange open for normal trading at ``now``?"""
+        return (now.weekday() < 5 and now.date().isoformat() not in self.holidays
+                and self.market_open <= now.time() < self.market_close)
 
 
 @dataclass
@@ -108,6 +115,10 @@ class ChargesConfig:
     opt_txn_pct_bse: float = 0.0325
     sebi_per_crore: float = 10.0
     stamp_buy_pct: float = 0.003
+    # Equity held overnight (delivery): no brokerage, but higher taxes and a DP fee per sale.
+    delivery_stt_pct: float = 0.1  # on both sides
+    delivery_stamp_buy_pct: float = 0.015
+    delivery_dp_sell_flat: float = 15.34  # including GST
     gst_pct: float = 18.0
 
 
@@ -144,6 +155,7 @@ class AppConfig:
     dashboard_port: int = 8765  # 0 disables the dashboard; always bound to 127.0.0.1
     instruments: list[InstrumentConfig] = field(default_factory=list)
     strategies: list[dict] = field(default_factory=list)
+    trading_profiles: dict = field(default_factory=dict)
 
     @property
     def is_live(self) -> bool:
@@ -229,9 +241,17 @@ def config_from_dict(raw: dict) -> AppConfig:
     built = {name: _build(cls, raw.pop(name, {})) for name, cls in sections.items()}
     instruments = [_build(InstrumentConfig, d) for d in raw.pop("instruments", [])]
     strategies = raw.pop("strategies", [])
+    trading_profiles_raw = raw.pop("trading_profiles", [])
+    trading_profiles = dict(DEFAULT_PROFILES)  # the built-in ones always exist; the config can change them
+    if isinstance(trading_profiles_raw, dict):
+        trading_profiles_raw = [{"name": name, **profile} for name, profile in trading_profiles_raw.items()]
+    for item in trading_profiles_raw:
+        profile = parse_profile(item)
+        trading_profiles[profile.name] = profile
     cfg = _build(AppConfig, raw)
     for name, obj in built.items():
         setattr(cfg, name, obj)
     cfg.instruments = instruments
     cfg.strategies = strategies
+    cfg.trading_profiles = trading_profiles
     return cfg.validate()

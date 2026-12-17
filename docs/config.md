@@ -11,7 +11,7 @@ The CLI loads `.env` from the directory containing the selected config file befo
 | `data_dir` | `./data` | SQLite files, access token, reports |
 | `kite_api_key_env` | `KITE_API_KEY` | env var holding the API key |
 | `kite_access_token_file` | `./data/access_token.txt` | written by `login` |
-| `warmup_days` | 5 | history preloaded at startup |
+| `warmup_days` | 5 | least history preloaded at startup; more is loaded when a timeframe needs it |
 | `candle_history` | 500 | completed candles kept in memory per stock and timeframe |
 | `dashboard_port` | 8765 | 0 disables. Always bound to 127.0.0.1. |
 
@@ -22,7 +22,7 @@ The CLI loads `.env` from the directory containing the selected config file befo
 | `market_open` / `market_close` | 09:15 / 15:30 | |
 | `first_entry` | 09:20 (example: 09:30) | global, on top of the strategy's own window |
 | `last_entry` | 14:45 | |
-| `square_off` | 15:10 | must be ≤ 15:20 (5 min before Zerodha's 15:25) |
+| `square_off` | 15:10 | closes scalping and intraday positions (swing and long-term are held). Must be ≤ 15:20 (5 min before Zerodha's 15:25) |
 | `square_off_confirm_timeout_s` | 120 | |
 | `holidays` | `[]` | `"YYYY-MM-DD"` list. The app won't run on these or on weekends. |
 
@@ -54,7 +54,7 @@ See [risk.md](risk.md). Built-in defaults: `max_trades_per_day` 5, `max_daily_lo
 
 ## `[charges]`
 
-Zerodha rates as of December 2026: equity intraday brokerage 0.03% capped at ₹20, STT 0.025% on the sell side, NSE transaction charge 0.00307%, SEBI fee ₹10/crore, stamp duty 0.003% on the buy side, GST 18% on (brokerage + SEBI fee + transaction charge). Check these against zerodha.com/charges from time to time.
+Zerodha rates as of December 2026: equity intraday brokerage 0.03% capped at ₹20, STT 0.025% on the sell side, NSE transaction charge 0.00307%, SEBI fee ₹10/crore, stamp duty 0.003% on the buy side, GST 18% on (brokerage + SEBI fee + transaction charge). Equity held overnight uses delivery rates instead: no brokerage, STT 0.1% on both sides, stamp duty 0.015% on the buy side and a ₹15.34 DP charge per sale (`delivery_stt_pct`, `delivery_stamp_buy_pct`, `delivery_dp_sell_flat`). Check these against zerodha.com/charges from time to time.
 
 ## `[[strategies]]` (MTF_ADX_PULLBACK)
 
@@ -66,6 +66,38 @@ class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
 ...
 ```
 
+Other strategies: [adding-a-strategy.md](adding-a-strategy.md). All share one journal: `<data_dir>/strategy.sqlite`, or MTF_ADX_PULLBACK's `db_path` if set.
+
+### Profiles and candles (any strategy)
+
+| Key | Default | |
+|---|---|---|
+| `profile` or `profiles` | `"scalping"` | which of the four profiles to run on; one instance each |
+| `timeframe` or `timeframes` | the profile's candle | only for strategies that use one candle: `"10m"`, `["5m", "15m"]`, or `{ intraday = ["5m", "15m"], swing = "1h" }` |
+
+### `strategies.params.per_profile.<profile>`
+
+Any parameter of the strategy, for one profile only. Everything else is shared:
+
+```toml
+[strategies.params]
+profiles = ["scalping", "long-term"]
+adx_min_2m = 20.0                     # both
+
+[strategies.params.per_profile.long-term]
+setup_valid_candles = 5               # only long-term
+first_entry = "10:00"
+
+[strategies.params.per_profile.long-term.filters]
+g_min_reward_r = 2.0
+```
+
+These stay the same for all profiles, because they apply per stock: `watchlist`, `shadow_variants`, `db_path`, `default_quantity`, `max_test_quantity`, `trade_limit`, `approve_increment`. Replays use the values of the profile being replayed.
+
+### `[trading_profiles.<name>]`
+
+`scalping`, `intraday`, `swing` and `long-term`. Set only what you want to change: `trend`, `pullback`, `execution`, `first_entry`, `last_entry`. See [timeframes.md](timeframes.md).
+
 ### Strategy parameters (`strategies.params`)
 
 | Key | Default | |
@@ -76,8 +108,10 @@ class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
 | `stop_buffer_ticks` | 1 | |
 | `max_entry_slippage_ticks` | 10 | |
 | `max_entry_slippage_r` | 0.3 | |
+| `setup_valid_candles` | 1 | execution candles after the setup candle that may trigger it; trading days for long-term |
+| `setup_low_invalidates` | true | drop the setup when the price reaches its low before the entry |
 | `retest_expiry_s` | 240 | |
-| `first_entry` / `last_entry` | 09:30 / 14:45 | |
+| `first_entry` / `last_entry` | from the profile (09:30 / 14:45) | a value here applies to every profile of the strategy |
 | `virtual_slippage_ticks` | 1 | shadow fills |
 | `default_quantity` | 1 | |
 | `max_test_quantity` | 1 | hard cap |
@@ -91,7 +125,7 @@ class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
 
 ### `strategies.params.indicators`
 
-`sma_fast` 20, `sma_slow` 200, `dmi_period` 14, `volume_period` 20, `min_candles_2m` 250, `min_candles_5m` 100, `min_candles_15m` 60.
+`sma_fast` 20, `sma_slow` 200, `dmi_period` 14, `volume_period` 20, `min_candles_2m` 250, `min_candles_5m` 100, `min_candles_15m` 60. The `2m`, `5m` and `15m` in parameter names stand for EXECUTION, PULLBACK and TREND, whatever candles the profile uses.
 
 ### `strategies.params.filters`
 

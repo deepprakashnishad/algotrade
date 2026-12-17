@@ -1,0 +1,41 @@
+.chart { margin: 0; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.chart figcaption { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.plot { position: relative; min-width: 0; }
+.plot svg { display: block; max-width: 100%; touch-action: pan-y; }
+svg .grid { stroke: var(--line); stroke-width: 1; }
+svg .axis { stroke: var(--axis); stroke-width: 1; }
+svg .tick { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+svg .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+svg .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+svg .end-label { fill: var(--ink); font-size: 12px; font-weight: 600; }
+svg .crosshair { stroke: var(--axis); stroke-width: 1; }
+.tooltip { position: absolute; z-index: 3; display: flex; flex-direction: column; padding: 7px 11px; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; box-shadow: var(--shadow); font-size: 13px; pointer-events: none; white-space: nowrap; }
+.tooltip span { color: var(--muted); }
+
+.bars { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.bars li { position: relative; display: grid; grid-template-columns: 36px minmax(0, 1fr) 56px; align-items: center; gap: 10px; height: 26px; font-size: 13px; border-radius: 4px; }
+.bars li:hover { background: var(--raised); }
+.bar-track { position: relative; height: 16px; }
+.bar { position: absolute; top: 0; bottom: 0; min-width: 2px; }
+.bar.pos { background: var(--series); border-radius: 0 4px 4px 0; }
+.bar.neg { background: var(--negative); border-radius: 4px 0 0 4px; }
+.zero { position: absolute; top: -5px; bottom: -5px; width: 1px; background: var(--axis); }
+.bar-value { text-align: right; font-variant-numeric: tabular-nums; }
+.bars .tooltip, .columns .tooltip { display: none; }
+.bars li:hover .tooltip, .bars li:focus-visible .tooltip, .columns li:hover .tooltip, .columns li:focus-visible .tooltip { display: flex; }
+.bars .tooltip { left: 46px; top: 100%; max-width: 260px; white-space: normal; }
+
+.columns { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; }
+.columns li { position: relative; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 176px; border-radius: 4px; }
+.columns li:hover { background: var(--raised); }
+.columns i { display: block; width: 100%; max-width: 24px; border-radius: 4px 4px 0 0; }
+.columns i.pos { background: var(--series); }
+.columns i.neg { background: var(--negative); }
+.column-value { font-size: 12px; }
+.column-name { width: 100%; text-align: center; border-top: 1px solid var(--axis); padding-top: 4px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.columns .tooltip { bottom: 100%; left: 50%; transform: translateX(-50%); }
+.columns li:nth-child(-n + 2) .tooltip { left: 0; transform: none; }
+.columns li:nth-child(n + 11) .tooltip { left: auto; right: 0; transform: none; }
+@media (forced-colors: active) {
+  .bar, .columns i { background: CanvasText; }
+}

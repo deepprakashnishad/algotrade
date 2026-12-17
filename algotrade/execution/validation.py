@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 
-from ..models import Instrument, OrderRequest, OrderType, Side
+from ..models import CNC, MIS, Instrument, InstrumentType, OrderRequest, OrderType, Side
 
 TRADABLE_EXCHANGES = frozenset({"NSE", "BSE", "NFO", "BFO"})
 
@@ -43,8 +43,11 @@ def validate_order(req: OrderRequest, max_order_value: float,
         errors.append(f"exchange {inst.exchange} not supported")
     if inst.is_index:
         errors.append(f"{inst.tradingsymbol} is an index and cannot be traded directly")
-    if req.product != "MIS":
-        errors.append("only MIS (intraday) orders are allowed")
+    if req.product == CNC:
+        if inst.instrument_type is not InstrumentType.EQ or inst.exchange not in ("NSE", "BSE"):
+            errors.append("CNC (delivery) orders are only for NSE and BSE shares")
+    elif req.product != MIS:
+        errors.append(f"product {req.product} not supported: use MIS (same day) or CNC (overnight shares)")
     if req.quantity <= 0:
         errors.append("quantity must be positive")
     if inst.lot_size > 1 and req.quantity % inst.lot_size:

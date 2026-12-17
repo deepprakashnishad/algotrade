@@ -3,6 +3,11 @@
 Order placement is refused unless the app config is in live mode, which in
 turn needs the explicit consent environment variable (see config.py). Paper
 mode uses Kite only for market data, instruments and read-only calls.
+
+MIS only. Holding delivery (CNC) positions for real also needs the holdings API
+(shares leave the day's positions after settlement), the depository's approval
+to sell, and a stop that outlives the day (GTT). None of that exists here, so a
+CNC order is refused rather than sent as MIS.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ from datetime import date
 
 from ..clock import Clock, to_ist
 from ..config import LIVE_CONSENT_ENV, LIVE_CONSENT_VALUE
-from ..models import (BrokerOrder, BrokerPosition, Instrument, InstrumentType, OrderRequest, OrderStatus, OrderType,
+from ..models import (MIS, BrokerOrder, BrokerPosition, Instrument, InstrumentType, OrderRequest, OrderStatus, OrderType,
                       OrderUpdate, Side)
 from .broker import BrokerError
 
@@ -89,6 +94,8 @@ class KiteBroker:
 
     def place_order(self, req: OrderRequest) -> str:
         self._guard()
+        if req.product != MIS:
+            raise BrokerError(f"live {req.product} orders are not supported")
         k = self.kite
         kwargs = dict(
             variety=k.VARIETY_REGULAR,

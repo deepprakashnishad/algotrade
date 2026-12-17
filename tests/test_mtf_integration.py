@@ -18,8 +18,8 @@ from algotrade.models import OrderType, Side, Tick
 from algotrade.replay import run_replay
 from algotrade.strategies.mtf_adx import MtfAdxPullbackStrategy
 from algotrade.strategies.mtf_adx.params import VariantConfig, parse_params
-from algotrade.strategies.mtf_adx import reports
-from algotrade.strategies.mtf_adx.persistence import StockProgress, StrategyDB
+from algotrade import reports
+from algotrade.journal import StockProgress, StrategyDB
 
 from .conftest import RELIANCE, Harness, ist, make_cfg
 from .mtf_fixtures import SETUP_START, TOK, FakeView, evaluate, forming, good_2m, good_5m, good_15m, make_setup, \
@@ -171,7 +171,7 @@ def test_dashboard_requires_token(tmp_path):
         assert e.value.code == 403
         assert strat.progress[RELIANCE.token].enabled
         page = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
-        assert d.token in page
+        assert d.token not in page  # the page reads it from /api/session
         assert d.server.server_address[0] == "127.0.0.1"
     finally:
         d.stop()
@@ -284,6 +284,7 @@ def test_replay_stop_and_target_in_one_bar_assumes_stop():
     r.st(TOK)  # in trade
     r._manage(r.st(TOK), bar.high, bar.low, v.now(), v, bar_open=bar.open)
     assert r.closed[0]["exit_reason"] == "STOP_LOSS" and r.closed[0]["ambiguous"] == 1
+    assert r.closed[0]["mfe_r"] >= 3.0
 
 
 # ------------------------------------------------------------------ reports
@@ -357,3 +358,100 @@ def test_store_drops_out_of_order_ticks(h):
     h.app.step()
     assert h.store.ltp(RELIANCE.token) == 2500.0
     assert h.store.out_of_order >= 1
+
+
+def test_write_all_reports_are_utf8(tmp_path):
+    row = _row(3.0, 3.0, mode="REPLAY", variant="V0", symbol="TEST",
+               entry_mode="T1", exit_mode="STOP", details={})
+    paths = reports.write_all([row], tmp_path)
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "⚠ small sample" in summary
+    assert all(p.exists() for p in paths)
+
+
+def test_dashboard_phase1_api(tmp_path):
+    h, _ = mtf_harness(tmp_path)
+    replay_dir = tmp_path / "replay"
+    replay_dir.mkdir()
+    (replay_dir / "replay.sqlite").touch()
+    (replay_dir / "summary.md").write_text("Replay summary ⚠", encoding="utf-8")
+    d = Dashboard(h.app, "mtf", str(tmp_path / "api.sqlite"), "paper", port=0,
+                  replay_dir=str(replay_dir))
+    d.start()
+    try:
+        port = d.server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        health = json.loads(urllib.request.urlopen(base + "/api/health", timeout=5).read())
+        assert health["database"]["ready"]
+
+        reports_api = json.loads(urllib.request.urlopen(base + "/api/reports", timeout=5).read())
+        assert any(r["filename"] == "summary.md" for r in reports_api["items"])
+
+        replays = json.loads(urllib.request.urlopen(base + "/api/replays", timeout=5).read())
+        assert replays["items"][0]["summary_available"] is True
+
+        trades = json.loads(urllib.request.urlopen(base + "/api/trades?limit=10&offset=0", timeout=5).read())
+        assert trades["items"] == []
+        assert trades["total"] == 0
+        assert trades["limit"] == 10
+        assert trades["offset"] == 0
+
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(base + "/api/trades?limit=nope", timeout=5)
+        assert exc.value.code == 400
+
+        summary = urllib.request.urlopen(base + "/reports/summary.md", timeout=5).read().decode("utf-8")
+        assert "Results marked SHADOW or REPLAY" in summary
+    finally:
+        d.stop()
+
+
+def test_load_csv_deduplicates_timestamps(tmp_path):
+    from algotrade.replay import load_csv
+    csv_path = tmp_path / "TEST.csv"
+    csv_path.write_text(
+        "date,open,high,low,close,volume\n"
+        "2026-12-07 09:15:00,100,101,99,100,10\n"
+        "2026-12-07 09:15:00,100,102,98,101,20\n"
+        "2026-12-07 09:16:00,101,103,100,102,30\n",
+        encoding="utf-8")
+    bars = load_csv(csv_path, 123)
+    assert len(bars) == 2
+    assert bars[0].high == 102 and bars[0].volume == 20
+
+
+def test_clear_replay_preserves_non_replay_rows(tmp_path):
+    db = StrategyDB(str(tmp_path / "clear.sqlite"), "replay")
+    db.journal_trade({"trade_id": "replay-row", "run_mode": "replay"})
+    db.journal_trade({"trade_id": "paper-row", "run_mode": "paper"})
+    db.flush()
+    db.clear_replay()
+    assert [r["trade_id"] for r in db.query("SELECT trade_id FROM trades")] == ["paper-row"]
+    db.close()
+
+
+def test_trading_profile_defaults_and_validation():
+    from algotrade.timeframes import DEFAULT_PROFILES, TradingProfile, Timeframe
+
+    assert DEFAULT_PROFILES["scalping"].roles == {
+        "TREND": Timeframe("15m"), "PULLBACK": Timeframe("5m"), "EXECUTION": Timeframe("2m")
+    }
+    with pytest.raises(ValueError):
+        TradingProfile("bad", Timeframe("5m"), Timeframe("15m"), Timeframe("2m")).validate()
+
+
+def test_mtf_scalping_profile_matches_legacy_timeframes():
+    from algotrade.strategies.mtf_adx.strategy import MtfAdxPullbackStrategy
+
+    strat = MtfAdxPullbackStrategy("mtf", [], params={"profile": "scalping"})
+    assert strat.role_minutes(15) == 15
+    assert strat.role_minutes(5) == 5
+    assert strat.role_minutes(2) == 2
+
+
+def test_intraday_profile_replay_smoke():
+    p = parse_params({"indicators": {"min_candles_2m": 20, "min_candles_5m": 20, "min_candles_15m": 20}})
+    data = _replay_data(days=8, seed=19)
+    res = run_replay(data, p, variants=[], oos_fraction=0, profile="intraday")
+    assert res.days

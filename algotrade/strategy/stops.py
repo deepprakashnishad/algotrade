@@ -11,7 +11,10 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
+from ..codec import saved
 
+
+@saved
 class PriceRef(str, enum.Enum):
     UNDERLYING = "UNDERLYING"  # the instrument the signal was generated on
     TRADED = "TRADED"  # the instrument actually bought/sold (e.g. the option)
@@ -25,6 +28,7 @@ def _distance(entry: float, points: float | None, percent: float | None) -> floa
     raise ValueError("need points or percent")
 
 
+@saved
 @dataclass(frozen=True)
 class FixedStop:
     """Absolute ``price``, or ``points``/``percent`` away from the entry."""
@@ -44,6 +48,7 @@ class FixedStop:
         return entry - sign * _distance(entry, self.points, self.percent)
 
 
+@saved
 @dataclass(frozen=True)
 class TrailingStop:
     """Starts ``initial_*`` from entry, then follows the best price at ``trail_*``
@@ -66,6 +71,7 @@ class TrailingStop:
         return entry - sign * _distance(entry, self.initial_points, self.initial_percent)
 
 
+@saved
 @dataclass(frozen=True)
 class StructureStop:
     """A level from market structure (swing low/high, candle low, VWAP band...)
@@ -83,6 +89,7 @@ class StructureStop:
 StopSpec = FixedStop | TrailingStop | StructureStop
 
 
+@saved
 @dataclass(frozen=True)
 class Target:
     """Exactly one of: absolute ``price``, ``points``/``percent`` from entry, or
@@ -112,6 +119,7 @@ class InvalidStop(ValueError):
     pass
 
 
+@saved
 class StopTracker:
     """Tracks the live stop/target for one position on one price reference.
 

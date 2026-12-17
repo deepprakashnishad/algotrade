@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
 
+from ...codec import saved
+
 
 @dataclass
 class Action:
@@ -25,6 +27,7 @@ class Action:
     level: float | None = None
 
 
+@saved
 @dataclass
 class Excursion:
     entry: float
@@ -61,6 +64,7 @@ class Excursion:
         return self.r(self.mae_price)
 
 
+@saved
 class ExitPolicy:
     """One policy instance per trade. ``mode`` is one of params.EXIT_MODES."""
 

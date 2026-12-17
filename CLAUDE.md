@@ -7,7 +7,7 @@ Personal retail algo trading app for Zerodha Kite Connect. It trades Indian intr
 - **Never place real orders.** Not during development, not in tests, not in scripts. Use `PaperBroker` or `VirtualBook`. Never set `ALGOTRADE_ALLOW_LIVE` and never switch `mode` to `live` unless the owner explicitly authorizes it in writing for that session.
 - Paper mode stays the default. Don't weaken the live guard in `execution/kite_broker.py` (`_guard`) or the config check in `config.py`.
 - Never commit or print secrets: `config.toml`, `.env`, `data/`, access tokens, API keys/secrets, Telegram tokens, `*.sqlite`.
-- No overnight positions, no averaging, no pyramiding, one position per stock. Square-off must stay at least 5 minutes before Zerodha's 15:25 auto square-off.
+- Scalping and intraday never hold overnight; swing and long-term may. No averaging, no pyramiding, one position per stock. Square-off must stay at least 5 minutes before Zerodha's 15:25 auto square-off.
 - Every real position needs a verified **broker-side protective SL**. Exits modify that SL instead of placing a second sell order. Don't add code paths that place an exit while the SL is still live.
 - Never raise trade quantity automatically. `max_test_quantity` is a hard cap.
 - Don't claim profitability or a win rate without documented replay or paper results on **real** market data. Results from synthetic data must always be labelled synthetic.

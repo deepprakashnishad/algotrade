@@ -1,12 +1,17 @@
-"""Local web dashboard (stdlib only). Binds to 127.0.0.1.
+"""Local web dashboard and JSON API (stdlib only). Binds to 127.0.0.1. See docs/api.md.
 
 - Reads live state from ``app.latest_snapshot`` (refreshed by the event loop
   every second) and statistics from the strategy's SQLite journal.
 - Controls (enable/disable a stock, approve more testing, set quantity,
   add/remove watchlist symbols) are executed ON the event loop thread via
   ``app.post_command``, so they never race with trading logic.
-- Every POST must carry the per-process token embedded in the page
-  (X-AlgoTrade-Token header), which blocks cross-site request forgery.
+- Replays run in a separate process (``replay_runs.ReplayJobs``).
+- Every POST must carry the per-process token (X-AlgoTrade-Token header), which
+  blocks cross-site request forgery. Requests whose Host isn't this computer are
+  refused, so a hostile site can't read the token by DNS rebinding.
+- The page is the React app in ``frontend/``, built into ``algotrade/web``.
+- ``python -m algotrade dashboard`` serves the same thing without trading: past
+  results and replays only.
 """
 
 from __future__ import annotations
@@ -14,64 +19,455 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+import socket
+import sqlite3
+import sys
 import threading
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
-from .strategies.mtf_adx import reports
-from .strategies.mtf_adx.persistence import StrategyDB
+from . import replay_runs
+from .clock import SystemClock
+from .config import AppConfig
+from .replay import check_replayable
+from . import reports
+from .strategies.mtf_adx.core import entry_rules
+from .strategies.mtf_adx.params import REAL_VARIANT, parse_params, parse_variants, with_profile_window
+from .journal import StrategyDB
+from .strategy.base import Strategy
+from .strategy.engine import load_strategy_class
+from .strategy.instances import SELECTORS, instances, profile_params, selected_profiles, strategy_id
+from .timeframes import DEFAULT_PROFILES, TradingProfile
 
 log = logging.getLogger("algotrade.dashboard")
+
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+MAX_BODY = 64 * 1024
+CHUNK = 16 * 1024
+ENTRY_RULES = ("first_entry", "last_entry", "setup_valid_candles", "setup_low_invalidates")
+MODES = ("REAL", "SHADOW", "REPLAY")
+WEB_DIR = Path(__file__).parent / "web"
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+CSP = "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; " \
+      "frame-ancestors 'none'"
+NOT_BUILT = """<!doctype html><meta charset="utf-8"><title>AlgoTrade</title>
+<h1>The dashboard has not been built yet</h1>
+<p>Install Node.js 20 or later, then run this in the project folder and reload:</p>
+<pre>cd frontend
+npm install
+npm run build</pre>
+<p>Trading is not affected. The API is available at <a href="/api/state">/api/state</a>.</p>"""
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+def not_found(message: str = "not found") -> ApiError:
+    return ApiError(404, "NOT_FOUND", message)
+
+
+def _int(q: dict, key: str, default: int, low: int, high: int | None = None) -> int:
+    try:
+        n = max(low, int(q.get(key, default)))
+    except ValueError:
+        raise ValueError(f"{key} must be an integer") from None
+    return n if high is None else min(n, high)
+
+
+def _choice(q: dict, key: str, allowed: tuple, default: str | None = None) -> str | None:
+    value = q.get(key, default)
+    if value is not None and value not in allowed:
+        raise ValueError(f"{key} must be one of {', '.join(allowed)}")
+    return value
+
+
+class _Server(ThreadingHTTPServer):
+    # On Windows this flag would let two dashboards share one port unnoticed.
+    allow_reuse_address = sys.platform != "win32"
+
+
+def check_port(port: int) -> None:
+    with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            raise SystemExit(f"Port {port} is in use. Close the other AlgoTrade dashboard first, "
+                             "or change dashboard_port.") from None
+
+
+class OfflineApp:
+    """Stands in for the trading app when only past results are shown."""
+
+    latest_snapshot: dict = {}
+    strategies = SimpleNamespace(strategies=[])
+
+    def __init__(self, cfg: AppConfig):
+        self.cfg = cfg
+        self.clock = SystemClock()
+
+    def post_command(self, fn):
+        raise ApiError(409, "CONFLICT", "the trading app is not running")
+
+
+def _strategy_config(cfg: AppConfig) -> dict | None:
+    return next((sc for sc in cfg.strategies if "mtf_adx" in sc.get("class", "")), None)
+
+
+def _strategies(cfg: AppConfig) -> dict[str, tuple[dict, type[Strategy]]]:
+    """Config entry and class per strategy name. One that can't be loaded is left out: the
+    dashboard of past results must open anyway."""
+    out = {}
+    for sc in cfg.strategies:
+        try:
+            out[sc["name"]] = (sc, load_strategy_class(sc["class"]))
+        except Exception:
+            log.exception("strategy %s can't be loaded", sc.get("name"))
+    return out
+
+
+def build_dashboard(app, cfg: AppConfig, config_path: str, trading: bool = True,
+                    port: int | None = None) -> "Dashboard":
+    sc = _strategy_config(cfg) or {}
+    running = app.strategies.strategies
+    strategy = next((s for s in running if getattr(s, "db", None)), next(iter(running), None))
+    db = getattr(strategy, "db", None)
+    from .app import journal_path
+    db_path = db.path if db else str(journal_path(cfg))
+    replay_dir = Path(cfg.data_dir) / "replay"
+    variants = ["V0", *(v.id for v in parse_variants(sc.get("params", {}).get("shadow_variants")) if v.id != "V0")]
+    jobs = replay_runs.ReplayJobs(replay_dir, config_path, {**DEFAULT_PROFILES, **cfg.trading_profiles}, variants,
+                                  cfg.session, app.clock, strategies=_strategies(cfg))
+    return Dashboard(app, strategy.name if strategy else "", db_path, cfg.mode,
+                     port=cfg.dashboard_port if port is None else port,
+                     add_symbol=getattr(app, "add_symbol", None), remove_symbol=getattr(app, "remove_symbol", None),
+                     replay_dir=replay_dir, jobs=jobs, trading=trading)
+
+
+def serve_offline(cfg: AppConfig, config_path: str) -> None:
+    """``python -m algotrade dashboard``: no feed, no broker, no orders."""
+    port = cfg.dashboard_port or 8765
+    check_port(port)
+    dash = build_dashboard(OfflineApp(cfg), cfg, config_path, trading=False, port=port)
+    dash.start()
+    print(f"Dashboard (no trading): {dash.url}\nPress Ctrl+C to stop.")
+    try:
+        threading.Event().wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        dash.stop()
+        dash.db.close()
 
 
 class Dashboard:
     def __init__(self, app, strategy_name: str, db_path: str, run_mode: str, host: str = "127.0.0.1",
-                 port: int = 8765, add_symbol=None, remove_symbol=None):
+                 port: int = 8765, add_symbol=None, remove_symbol=None, replay_dir=None, jobs=None,
+                 trading: bool = True):
         self.app = app
+        self.trading = trading
         self.strategy_name = strategy_name
         self.db = StrategyDB(db_path, run_mode)
         self.run_mode = run_mode
         self.token = secrets.token_urlsafe(24)
         self.add_symbol = add_symbol
         self.remove_symbol = remove_symbol
-        self.server = ThreadingHTTPServer((host, port), self._handler())
+        self.server = _Server((host, port), self._handler())
         self.url = f"http://{host}:{port}/"
+        self.replay_dir = replay_dir
+        self.jobs: replay_runs.ReplayJobs | None = jobs
 
     def start(self) -> None:
-        threading.Thread(target=self.server.serve_forever, name="dashboard", daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.1,), name="dashboard", daemon=True).start()
         log.info("Dashboard at %s", self.url)
 
     def stop(self) -> None:
         self.server.shutdown()
+        self.server.server_close()
+        if self.jobs:
+            self.jobs.stop()
 
     # ------------------------------------------------------------------ data
-    def rows(self, mode: str | None = None) -> list[dict]:
-        return reports.load_rows(self.db, mode, None)
+    def _run_dir(self, run_id: str) -> Path:
+        run_dir = replay_runs.find_run(self.replay_dir, run_id)
+        if run_dir is None:
+            raise not_found(f"no replay run {run_id!r}")
+        return run_dir
+
+    @contextmanager
+    def journal(self, q: dict):
+        """The live journal, or a replay's when the request has ``run=<id>``."""
+        if "run" not in q:
+            yield self.db
+            return
+        run_dir = self._run_dir(q["run"])
+        if not (run_dir / "replay.sqlite").exists():
+            raise ApiError(409, "NOT_READY", "this replay has no results yet")
+        with replay_runs.open_results(run_dir) as db:
+            yield db
+
+    def _running_replay(self) -> str | None:
+        """Also marks a job that died without reporting as failed."""
+        return self.jobs.running() if self.jobs else None
+
+    def health(self) -> tuple[dict, int]:
+        try:
+            n = self.db.query("SELECT COUNT(*) AS n FROM trades")[0]["n"]
+            database = {"ready": True, "trades": n}
+        except sqlite3.Error as exc:
+            database = {"ready": False, "error": str(exc)}
+        stamp = (self.app.latest_snapshot or {}).get("time")
+        age = (self.app.clock.now() - datetime.fromisoformat(stamp)).total_seconds() if stamp else None
+        loop = {"ready": age is not None and age < 10, "snapshot_age_s": age}
+        ok = database["ready"] and (loop["ready"] or not self.trading)
+        return {"status": "ok" if ok else "degraded", "mode": self.run_mode, "trading": self.trading,
+                "database": database, "event_loop": loop,
+                "running_replay": self._running_replay()}, 200 if database["ready"] else 503
+
+    def session(self) -> dict:
+        return {"token": self.token, "mode": self.run_mode, "trading": self.trading,
+                "strategies": [s.name for s in self.app.strategies.strategies],
+                "replay_jobs_available": self.jobs is not None}
+
+    def config(self) -> dict:
+        """The settings in use, for display. Only named sections are sent, never
+        credentials, their variable names or file paths."""
+        cfg: AppConfig = self.app.cfg
+        sc = _strategy_config(cfg) or {"params": {}}
+        hidden = ("watchlist", "shadow_variants", "db_path", *SELECTORS)
+        raw = {k: v for k, v in sc["params"].items() if k not in (*hidden, "per_profile")}
+        params = asdict(parse_params(raw))
+        for key in ENTRY_RULES:  # shown per profile
+            params.pop(key)
+        configured = _strategy_config(cfg) is not None or not cfg.strategies
+
+        def profile(p: TradingProfile) -> dict:
+            if not configured:
+                return {**self._profile(p), "entry_rules": None, "changes": {}}
+            own = {k: v for k, v in profile_params(sc["params"], p.name).items() if k not in hidden}
+            changes = sc["params"].get("per_profile", {}).get(p.name, {})
+            flat = {f"{k}.{sub}" if sub else k: x for k, v in changes.items()
+                    for sub, x in (v.items() if isinstance(v, dict) else [("", v)])}
+            return {**self._profile(p), "entry_rules": entry_rules(parse_params(with_profile_window(own, p))),
+                    "changes": {k: v for k, v in flat.items() if k not in ENTRY_RULES}}
+
+        filters, indicators = params.pop("filters"), params.pop("indicators")
+        from .app import strategy_symbols
+        variants = [REAL_VARIANT, *(v for v in parse_variants(sc["params"].get("shadow_variants")) if v.id != "V0")]
+        if not configured:  # these describe MTF_ADX_PULLBACK only
+            params, filters, indicators, variants = {}, {}, {}, []
+        entries = cfg.strategies or [sc]
+        return {
+            "mode": cfg.mode, "session": asdict(cfg.session), "risk": asdict(cfg.risk),
+            "execution": asdict(cfg.execution), "paper": asdict(cfg.paper), "charges": asdict(cfg.charges),
+            "strategy": params, "filters": filters, "indicators": indicators,
+            "watchlist": list(dict.fromkeys(s for e in entries for s in strategy_symbols(cfg, e))),
+            "active_profiles": list(dict.fromkeys(p for e in entries for p in selected_profiles(e.get("params", {})))),
+            "strategies": [self._strategy(e, klass, {**DEFAULT_PROFILES, **cfg.trading_profiles})
+                           for e, klass in _strategies(cfg).values()],
+            "profiles": [profile(p) for p in {**DEFAULT_PROFILES, **cfg.trading_profiles}.values()],
+            "variants": [{**asdict(v), "shadow": v.id != "V0"} for v in variants]}
+
+    @staticmethod
+    def _strategy(entry: dict, klass: type[Strategy], profiles: dict[str, TradingProfile]) -> dict:
+        """``choices``: for every profile, the candles the strategy would run on. One that
+        uses a single candle can have several choices."""
+        params = entry.get("params", {})
+        single = len(klass.roles) == 1
+        choices = {}
+        for name in profiles:
+            tfs = params.get("timeframes", params.get("timeframe")) if single else None
+            tfs = tfs.get(name) if isinstance(tfs, dict) else tfs
+            own = {k: v for k, v in params.items() if k not in SELECTORS}
+            try:
+                found = instances({**entry, "params": {**own, "profile": name, **({"timeframes": tfs} if tfs else {})}},
+                                  klass, profiles)
+            except ValueError:  # for example a daily candle on an intraday profile
+                found = instances({**entry, "params": {**own, "profile": name}}, klass, profiles)
+            choices[name] = [{r: str(tf) for r, tf in i.timeframes.items()} for i in found]
+        return {"name": entry["name"], "id": strategy_id(entry, klass), "version": klass.version,
+                "profiles": selected_profiles(params), "single_timeframe": single, "choices": choices,
+                "has_variants": klass.own_journal}
+
+    @staticmethod
+    def _profile(p: TradingProfile) -> dict:
+        try:
+            check_replayable(p)
+            problem = None
+        except ValueError as exc:
+            problem = str(exc)
+        return {"name": p.name, "timeframes": {role: str(tf) for role, tf in p.roles.items()},
+                "overnight": p.overnight, "live_enabled": p.live_enabled, "replay_problem": problem}
+
+    def _filters(self, q: dict) -> dict:
+        where: dict = {}
+        for key, value in (("mode", _choice(q, "mode", MODES)),
+                           ("run_mode", _choice(q, "run_mode", ("paper", "live", "replay"))),
+                           ("strategy_id", q.get("strategy")),
+                           *((k, q.get(k)) for k in ("symbol", "variant", "profile", "exit_reason"))):
+            if value:
+                where[f"{key} ="] = value
+        for key, comparison in (("date_from", "trading_date >="), ("date_to", "trading_date <=")):
+            if key in q:
+                try:
+                    where[comparison] = date.fromisoformat(q[key]).isoformat()
+                except ValueError:
+                    raise ValueError(f"{key} must be YYYY-MM-DD") from None
+        return where
+
+    def trade_page(self, q: dict) -> dict:
+        where = self._filters(q)
+        limit, offset = _int(q, "limit", 300, 1, 1000), _int(q, "offset", 0, 0)
+        sort, order = q.get("sort", "exit_ts"), _choice(q, "order", ("asc", "desc"), "desc")
+        with self.journal(q) as db:
+            rows, total = reports.trade_page(db, where, sort, order == "desc", limit, offset)
+        return {"items": rows, "total": total, "limit": limit, "offset": offset, "sort": sort, "order": order}
+
+    def performance(self, q: dict) -> dict:
+        variant = q.get("variant", "V0")
+        where = self._filters({k: v for k, v in q.items() if k != "variant"})
+        with self.journal(q) as db:
+            return reports.performance(db, where, variant)
+
+    def trade(self, trade_id: str, q: dict) -> dict:
+        with self.journal(q) as db:
+            rows = db.query("SELECT * FROM trades WHERE trade_id=?", (trade_id,))
+        if not rows:
+            raise not_found(f"no trade {trade_id!r}")
+        rows[0]["details"] = json.loads(rows[0]["details"] or "{}")
+        return rows[0]
+
+    def report_inventory(self) -> list[dict]:
+        return [{"name": name, "filename": f"{name}.csv", "content_type": "text/csv"} for name in reports.REPORTS] + [
+            {"name": "summary", "filename": "summary.md", "content_type": "text/markdown"}]
+
+    def report(self, filename: str, q: dict) -> tuple[bytes, str]:
+        item = next((r for r in self.report_inventory() if r["filename"] == filename), None)
+        if item is None:
+            raise not_found(f"no report {filename!r}")
+        mode = _choice(q, "mode", MODES)
+        with self.journal(q) as db:
+            rows = reports.load_rows(db, mode)
+        if item["name"] == "summary":
+            run = replay_runs.read_meta(self._run_dir(q["run"])) if q.get("run") else None
+            text = reports.summary_markdown(rows, run=run)
+        else:
+            text = reports.report_csv(rows, item["name"])
+        return text.encode("utf-8"), f"{item['content_type']}; charset=utf-8"
+
+    def replays(self) -> list[dict]:
+        self._running_replay()
+        return replay_runs.list_runs(self.replay_dir)
+
+    def replay(self, run_id: str) -> dict:
+        self._running_replay()
+        run_dir = self._run_dir(run_id)
+        out = replay_runs.describe(run_id, run_dir)
+        rows = []
+        if out["results_available"]:
+            try:
+                with replay_runs.open_results(run_dir) as db:
+                    rows = reports.load_rows(db, details=False)
+            except sqlite3.OperationalError:
+                pass  # the file exists but nothing is written yet
+        samples = {"ALL": rows}
+        split = out.get("out_of_sample_from")
+        if split:
+            samples["IN_SAMPLE"] = [r for r in rows if r["trading_date"] < split]
+            samples["OUT_OF_SAMPLE"] = [r for r in rows if r["trading_date"] >= split]
+        out["by_variant"] = [{"sample": name, "variant": g.pop("group"), **g} for name, rs in samples.items()
+                             for g in reports.group_metrics(rs, lambda r: r["variant"])]
+        return out
 
     def state(self) -> dict:
-        snap = dict(self.app.latest_snapshot or {})
-        real = [r for r in self.rows("REAL") if r["run_mode"] == self.run_mode]
+        snap = {"mode": self.run_mode, **(self.app.latest_snapshot or {}), "trading": self.trading}
+        real = reports.load_rows(self.db, "REAL", self.run_mode, details=False)
         snap["summary_real"] = reports.metrics(real)
         by_stock = {g["group"][1]: g for g in reports.group_metrics(real, lambda r: ("REAL", r["symbol"]))}
         snap["stock_metrics"] = by_stock
         return snap
 
     def shadow(self) -> list[dict]:
-        rows = [r for r in self.rows() if r["mode"] in ("SHADOW", "REAL")]
-        return reports.group_metrics(rows, lambda r: f"{r['mode']}:{r['variant']}")
+        rows = [r for r in reports.load_rows(self.db, details=False) if r["mode"] in ("SHADOW", "REAL")]
+        several = len({r.get("strategy_id") for r in rows}) > 1
+        return reports.group_metrics(rows, lambda r: f"{r['mode']}:" + (f"{r['strategy_id']}:" if several else "")
+                                     + r["variant"])
 
-    def command(self, kind: str, path: list[str], body: dict) -> dict:
-        if kind == "stock":
-            token, cmd = int(path[0]), path[1]
-            fut = self.app.post_command(lambda: self.app.strategies.command(
-                self.strategy_name, cmd, {"token": token, **body}))
-            return fut.result(timeout=10)
-        if kind == "watchlist":
-            fn = self.add_symbol if path[0] == "add" else self.remove_symbol if path[0] == "remove" else None
-            if fn is None:
-                raise ValueError("watchlist changes are not available in this mode")
-            return self.app.post_command(lambda: fn(body["symbol"])).result(timeout=120)
-        raise ValueError("unknown command")
+    # -------------------------------------------------------------- commands
+    def stock_command(self, token: str, command: str, body: dict) -> dict:
+        args = {**body, "token": int(token)}
+        strategy = args.pop("strategy", None) or self.strategy_name
+        if command == "set_quantity" and type(args.get("quantity")) is not int:
+            raise ValueError("quantity must be a whole number")
+        return self.app.post_command(
+            lambda: self.app.strategies.command(strategy, command, args)).result(timeout=10)
+
+    def watchlist_command(self, action: str, body: dict) -> dict:
+        if action not in ("add", "remove"):
+            raise not_found()
+        fn = self.add_symbol if action == "add" else self.remove_symbol
+        if fn is None:
+            raise ApiError(409, "CONFLICT", "watchlist changes are not available in this mode")
+        symbol = body.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("symbol is required")
+        return self.app.post_command(lambda: fn(symbol.strip())).result(timeout=120)
+
+    def _need_jobs(self) -> replay_runs.ReplayJobs:
+        if self.jobs is None:
+            raise ApiError(409, "CONFLICT", "replay jobs are not available")
+        return self.jobs
+
+    # --------------------------------------------------------------- routing
+    def get(self, path: list[str], q: dict) -> tuple[object, int]:
+        match path:
+            case ["health"]:
+                return self.health()
+            case ["session"]:
+                return self.session(), 200
+            case ["config"]:
+                return self.config(), 200
+            case ["performance"]:
+                return self.performance(q), 200
+            case ["state"]:
+                return self.state(), 200
+            case ["shadow"]:
+                return self.shadow(), 200
+            case ["trades"]:
+                return self.trade_page(q), 200
+            case ["trades" | "trade", trade_id]:
+                return self.trade(trade_id, q), 200
+            case ["reports"]:
+                return {"items": self.report_inventory()}, 200
+            case ["replays"]:
+                return {"items": self.replays()}, 200
+            case ["replays", run_id]:
+                return self.replay(run_id), 200
+        raise not_found()
+
+    def post(self, path: list[str], body: dict) -> tuple[object, int]:
+        match path:
+            case ["stock", token, command]:
+                return self.stock_command(token, command, body), 200
+            case ["watchlist", action]:
+                return self.watchlist_command(action, body), 200
+            case ["replay"]:
+                return self._need_jobs().start(body), 202
+            case ["replays", run_id, "cancel"]:
+                self._run_dir(run_id)
+                return self._need_jobs().cancel(run_id), 200
+        raise not_found()
 
     # --------------------------------------------------------------- handler
     def _handler(self):
@@ -81,154 +477,104 @@ class Dashboard:
             def log_message(self, fmt, *args):  # quiet
                 log.debug(fmt, *args)
 
-            def _send(self, code: int, body: bytes, ctype: str = "application/json", extra: dict | None = None):
+            def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Security-Policy", CSP)
                 for k, v in (extra or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                # One large send over loopback can hang on Windows and end in a
+                # reset (seen from 100 KB up). Small pieces don't.
+                for i in range(0, len(body), CHUNK):
+                    self.wfile.write(body[i:i + CHUNK])
 
             def _json(self, obj, code=200):
-                self._send(code, json.dumps(obj, default=str).encode())
+                self._send(code, json.dumps(obj, default=str, ensure_ascii=False).encode("utf-8"),
+                           "application/json; charset=utf-8")
+
+            def _check_host(self) -> None:
+                try:
+                    host = urlsplit(f"//{self.headers.get('Host', '')}").hostname
+                except ValueError:
+                    host = None
+                if host not in LOCAL_HOSTS:
+                    raise ApiError(403, "FORBIDDEN", "only local requests are allowed")
+
+            def _answer(self, fn) -> None:
+                """Runs ``fn`` and turns every failure into ``{"error", "code"}``."""
+                try:
+                    self._check_host()
+                    return fn()
+                except ConnectionError:
+                    return  # the browser went away
+                except ApiError as exc:
+                    status, code, message = exc.status, exc.code, str(exc)
+                except replay_runs.JobConflict as exc:
+                    status, code, message = 409, "CONFLICT", str(exc)
+                except FutureTimeout:
+                    status, code, message = 504, "TIMEOUT", "the trading loop did not answer; the command may still run"
+                except (ValueError, TypeError) as exc:
+                    status, code, message = 400, "BAD_REQUEST", str(exc)
+                except sqlite3.Error as exc:
+                    log.exception("dashboard database error")
+                    status, code, message = 503, "DATABASE_UNAVAILABLE", str(exc)
+                except Exception as exc:
+                    log.exception("dashboard request failed")
+                    status, code, message = 500, "INTERNAL_ERROR", str(exc) or type(exc).__name__
+                self._json({"error": message, "code": code}, status)
 
             def do_GET(self):
                 u = urlparse(self.path)
                 q = {k: v[0] for k, v in parse_qs(u.query).items()}
-                try:
-                    if u.path == "/":
-                        self._send(200, PAGE.replace("__TOKEN__", dash.token).encode(), "text/html; charset=utf-8")
-                    elif u.path == "/api/state":
-                        self._json(dash.state())
-                    elif u.path == "/api/shadow":
-                        self._json(dash.shadow())
-                    elif u.path == "/api/trades":
-                        rows = dash.rows(q.get("mode"))
-                        if q.get("symbol"):
-                            rows = [r for r in rows if r["symbol"] == q["symbol"]]
-                        if q.get("variant"):
-                            rows = [r for r in rows if r["variant"] == q["variant"]]
-                        for r in rows:
-                            r.pop("details", None)
-                        self._json(rows[-300:])
-                    elif u.path.startswith("/api/trade/"):
-                        tid = u.path.rsplit("/", 1)[1]
-                        rows = dash.db.query("SELECT * FROM trades WHERE trade_id=?", (tid,))
-                        if not rows:
-                            return self._json({"error": "not found"}, 404)
-                        rows[0]["details"] = json.loads(rows[0]["details"] or "{}")
-                        self._json(rows[0])
-                    elif u.path.startswith("/reports/"):
-                        name = u.path.rsplit("/", 1)[1]
-                        rows = dash.rows(q.get("mode"))
-                        if name == "summary.md":
-                            body = reports.summary_markdown(rows).encode()
-                            ctype = "text/markdown; charset=utf-8"
-                        else:
-                            body = reports.report_csv(rows, name.removesuffix(".csv")).encode()
-                            ctype = "text/csv; charset=utf-8"
-                        self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
+                parts = [unquote(p) for p in u.path.split("/") if p]
+
+                def answer():
+                    if not parts:
+                        page = WEB_DIR / "index.html"
+                        body = page.read_bytes() if page.exists() else NOT_BUILT.encode("utf-8")
+                        self._send(200, body, MIME[".html"])
+                    elif parts[0] == "assets" and len(parts) == 2:
+                        # only names that are listed in the folder, so no path tricks
+                        file = next((f for f in (WEB_DIR / "assets").glob("*") if f.name == parts[1]), None)
+                        if file is None or file.suffix not in MIME:
+                            raise not_found()
+                        self._send(200, file.read_bytes(), MIME[file.suffix])
+                    elif parts[0] == "reports" and len(parts) == 2:
+                        body, ctype = dash.report(parts[1], q)
+                        self._send(200, body, ctype, {"Content-Disposition": f'attachment; filename="{parts[1]}"'})
+                    elif parts[0] == "api":
+                        self._json(*dash.get(parts[1:], q))
                     else:
-                        self._json({"error": "not found"}, 404)
-                except Exception as exc:
-                    log.exception("dashboard GET failed")
-                    self._json({"error": str(exc)}, 500)
+                        raise not_found()
+                self._answer(answer)
 
             def do_POST(self):
-                if self.headers.get("X-AlgoTrade-Token") != dash.token:
-                    return self._json({"error": "forbidden"}, 403)
-                parts = [p for p in urlparse(self.path).path.split("/") if p]
-                n = int(self.headers.get("Content-Length") or 0)
+                # Read the body before any refusal: closing a connection with
+                # unread data makes Windows reset it, and the answer is lost.
                 try:
-                    body = json.loads(self.rfile.read(n) or b"{}")
-                    if len(parts) < 3 or parts[0] != "api":
-                        return self._json({"error": "not found"}, 404)
-                    self._json(dash.command(parts[1], parts[2:], body))
-                except Exception as exc:
-                    self._json({"error": str(exc)}, 400)
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    n = -1
+                raw = self.rfile.read(n) if 0 <= n <= MAX_BODY else None
+                parts = [unquote(p) for p in urlparse(self.path).path.split("/") if p]
+
+                def answer():
+                    sent = self.headers.get("X-AlgoTrade-Token", "")
+                    if not secrets.compare_digest(sent.encode(), dash.token.encode()):
+                        raise ApiError(403, "FORBIDDEN", "missing or wrong X-AlgoTrade-Token header")
+                    if raw is None:
+                        raise ApiError(413, "TOO_LARGE", f"the body must be at most {MAX_BODY} bytes")
+                    body = json.loads(raw or b"{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("the body must be a JSON object")
+                    if parts[:1] != ["api"]:
+                        raise not_found()
+                    self._json(*dash.post(parts[1:], body))
+                self._answer(answer)
 
         return H
-
-
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>AlgoTrade · MTF ADX Pullback</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
- body{font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:0;background:#f6f7f9;color:#1d232b}
- header{background:#1d232b;color:#fff;padding:10px 18px;display:flex;gap:18px;align-items:center;flex-wrap:wrap}
- header b{font-size:15px} .pill{padding:2px 8px;border-radius:10px;background:#3a4452;font-size:12px}
- .paper{background:#2f6f4f}.live{background:#a3262a}
- main{padding:14px 18px;display:grid;gap:14px}
- section{background:#fff;border:1px solid #e1e4e8;border-radius:8px;padding:12px 14px;overflow-x:auto}
- h2{font-size:14px;margin:0 0 8px} table{border-collapse:collapse;width:100%}
- th,td{padding:4px 8px;border-bottom:1px solid #eef0f2;text-align:right;white-space:nowrap}
- th:first-child,td:first-child{text-align:left} th{font-weight:600;color:#56606b;background:#fafbfc;position:sticky;top:0}
- .ok{color:#1a7f37}.bad{color:#cf222e}.muted{color:#8b949e}.warn{color:#9a6700}
- .kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
- .kpi{background:#fafbfc;border:1px solid #eef0f2;border-radius:6px;padding:6px 8px}
- .kpi span{display:block;color:#56606b;font-size:11px}.kpi b{font-size:15px}
- button{font:inherit;padding:2px 8px;border:1px solid #d0d7de;border-radius:5px;background:#fff;cursor:pointer}
- button:hover{background:#f3f4f6} pre{background:#f6f8fa;padding:8px;border-radius:6px;max-height:420px;overflow:auto;white-space:pre-wrap}
- .banner{background:#fff8c5;border:1px solid #e9d36b;padding:6px 10px;border-radius:6px}
-</style></head><body>
-<header><b>AlgoTrade · MTF_ADX_PULLBACK_V1</b><span id="mode" class="pill"></span><span id="feed" class="pill"></span>
-<span id="sq" class="pill"></span><span id="clock" class="pill"></span><span id="kill" class="pill"></span></header>
-<main>
-<div class="banner">Shadow results are hypothetical (virtual fills). REAL rows are broker executions (the paper broker in paper mode).
-Samples under 30 trades are early screening only; nothing here proves profitability.</div>
-<section><h2>Overall (real trades)</h2><div id="kpis" class="kpis"></div></section>
-<section><h2>Stock-wise testing</h2>
-<div style="margin-bottom:6px">Add symbol <input id="addsym" placeholder="NSE:SYMBOL" size="14"> <button onclick="addSym()">Add</button></div>
-<table id="stocks"></table></section>
-<section><h2>Live setup monitor</h2><table id="monitor"></table></section>
-<section><h2>Shadow comparison</h2><table id="shadow"></table></section>
-<section><h2>Trades</h2><div>Filter: <select id="tmode"><option value="">all</option><option>REAL</option><option>SHADOW</option><option>REPLAY</option></select>
- <input id="tsym" placeholder="symbol" size="10"> <button onclick="loadTrades()">Load</button>
- · Reports: <span id="replinks"></span></div><table id="trades"></table><pre id="tradedetail" style="display:none"></pre></section>
-<section><h2>Recent alerts</h2><table id="alerts"></table></section>
-</main>
-<script>
-const TOKEN="__TOKEN__";
-const f=(x,d=2)=>x==null?'<span class=muted>–</span>':(typeof x==='number'?x.toFixed(d):x);
-const pct=x=>x==null?'<span class=muted>–</span>':(x*100).toFixed(0)+'%';
-const yn=(b)=>b==null?'<span class=muted>–</span>':(b?'<span class=ok>✔</span>':'<span class=bad>✘</span>');
-async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','X-AlgoTrade-Token':TOKEN},body:JSON.stringify(body||{})});const j=await r.json();if(j.error)alert(j.error);refresh();return j}
-function addSym(){const s=document.getElementById('addsym').value.trim();if(s)post('/api/watchlist/add',{symbol:s})}
-function kpis(m){const k=[['Trades','trades',0],['Wins','wins',0],['Losses','losses',0],['Breakeven','breakeven',0],['Win rate','win_rate','%'],
- ['Gross P&L','gross_pnl'],['Net P&L','net_pnl'],['Total R','total_net_r'],['Avg win R','avg_win_r'],['Avg loss R','avg_loss_r'],
- ['Realized R:R','realized_rr'],['Profit factor','profit_factor'],['Expectancy R','expectancy_net_r'],['Max DD R','max_drawdown_r']];
- return k.map(([t,key,d])=>`<div class=kpi><span>${t}</span><b>${d==='%'?pct(m[key]):f(m[key],d===0?0:2)}</b></div>`).join('')+(m.sample_warning?'<div class="kpi warn"><span>Sample</span><b>small</b></div>':'')}
-async function refresh(){
- const s=await (await fetch('/api/state')).json();
- document.getElementById('mode').textContent=(s.mode||'').toUpperCase();document.getElementById('mode').className='pill '+(s.mode||'');
- document.getElementById('feed').textContent='Feed '+(s.feed||'?');document.getElementById('sq').textContent='Square-off '+(s.square_off||'?');
- document.getElementById('clock').textContent=(s.time||'').slice(11,19);document.getElementById('kill').textContent=s.kill_switch?('KILL: '+s.kill_switch):(s.entries_blocked?('Blocked: '+s.entries_blocked):'Entries allowed');
- const st=(s.strategies||{});const name=Object.keys(st)[0];const S=st[name]||{stocks:[],shadow:{}};
- const sm=s.summary_real||{};document.getElementById('kpis').innerHTML=kpis(sm)+`<div class=kpi><span>Monitored</span><b>${S.monitored||0}</b></div><div class=kpi><span>Active setups</span><b>${S.active_setups||0}</b></div><div class=kpi><span>Open positions</span><b>${(s.open_positions||[]).length}</b></div>`;
- const M=s.stock_metrics||{};
- document.getElementById('stocks').innerHTML='<tr><th>Stock</th><th>Status</th><th>Enabled</th><th>Trades</th><th>W</th><th>L</th><th>BE</th><th>Win%</th><th>Gross</th><th>Net</th><th>R</th><th>Avg win R</th><th>PF</th><th>Qty</th><th>Position</th><th>State</th><th></th></tr>'+
-  S.stocks.map(x=>{const p=x.progress||{};const m=M[x.symbol]||{};return `<tr><td>${x.symbol}</td><td>${p.status}</td><td>${yn(p.enabled)}</td><td>${p.completed}/${p.trade_limit}</td><td>${f(m.wins,0)}</td><td>${f(m.losses,0)}</td><td>${f(m.breakeven,0)}</td><td>${pct(m.win_rate)}</td><td>${f(m.gross_pnl)}</td><td>${f(m.net_pnl)}</td><td>${f(m.total_net_r)}</td><td>${f(m.avg_win_r)}</td><td>${f(m.profit_factor)}</td><td>${p.quantity}</td><td>${x.position?x.position.qty+' @ '+f(x.position.entry_price):'–'}</td><td>${x.phase}${x.ready?'':' <span class=warn>(warming)</span>'}${x.degraded?' <span class=bad>'+x.degraded+'</span>':''}</td>
-  <td>${p.enabled?`<button onclick="post('/api/stock/${x.token}/disable')">Disable</button>`:`<button onclick="post('/api/stock/${x.token}/enable')">Enable</button>`}
-  ${p.status==='REVIEW_PENDING'?`<button onclick="if(confirm('Approve 10 more real test trades?'))post('/api/stock/${x.token}/approve')">Approve more</button>`:''}
-  <button onclick="const q=prompt('Quantity (max is the testing cap)',${p.quantity});if(q)post('/api/stock/${x.token}/set_quantity',{quantity:+q})">Qty</button>
-  <button onclick="document.getElementById('tsym').value='${x.symbol}';loadTrades()">Trades</button></td></tr>`}).join('');
- document.getElementById('monitor').innerHTML='<tr><th>Stock</th><th>LTP</th><th>2m SMA trend</th><th>2m ADX / DI</th><th>5m ADX</th><th>15m bias</th><th>Setup</th><th>Trigger</th><th>Stop</th><th>Dist.</th><th>Failed mandatory</th><th>Filters A–J</th></tr>'+
-  S.stocks.map(x=>{const t=x.trend_2m,m=x.momentum_2m,a=x.adx_5m,b=x.bias_15m,su=x.setup;return `<tr><td>${x.symbol}</td><td>${f(x.ltp)}</td>
-  <td>${t?(yn(t.above)+' '+yn(t.rising)):'–'}</td><td>${m?(f(m.adx,1)+' '+yn(m.adx_rising)+' +'+f(m.pdi,1)+'/-'+f(m.mdi,1)):'–'}</td><td>${a?(f(a.adx,1)+' '+yn(a.rising)):'–'}</td>
-  <td>${b?(yn(b.bullish)+' ADX '+f(b.adx,1)):'–'}</td><td>${su?su.candle+' '+su.state:'–'}</td><td>${su?f(su.trigger):'–'}</td><td>${su?f(su.stop):'–'}</td><td>${su?f(su.distance):'–'}</td>
-  <td class=bad>${(x.failed||[]).join(', ')}</td><td>${Object.entries(x.filters||{}).map(([k,v])=>`<span class=${v?'ok':'bad'}>${k}</span>`).join(' ')}</td></tr>`}).join('');
- const sh=await (await fetch('/api/shadow')).json();
- document.getElementById('shadow').innerHTML='<tr><th>Variant</th><th>Trades</th><th>Win%</th><th>Avg win R</th><th>Avg loss R</th><th>Total R</th><th>Expectancy R</th><th>PF</th><th>Max DD R</th><th>Max consec. L</th><th>Avg MFE</th><th>Avg MAE</th><th>≥3R</th><th>≥4R</th><th>≥5R</th></tr>'+
-  sh.map(g=>`<tr><td>${g.group}${g.sample_warning?' <span class=warn>(n='+g.trades+', small)</span>':''}</td><td><b>${g.trades}</b></td><td>${pct(g.win_rate)}</td><td>${f(g.avg_win_r)}</td><td>${f(g.avg_loss_r)}</td><td>${f(g.total_net_r)}</td><td>${f(g.expectancy_net_r)}</td><td>${f(g.profit_factor)}</td><td>${f(g.max_drawdown_r)}</td><td>${f(g.max_consecutive_losses,0)}</td><td>${f(g.avg_mfe_r)}</td><td>${f(g.avg_mae_r)}</td><td>${pct(g.pct_reached_3r)}</td><td>${pct(g.pct_reached_4r)}</td><td>${pct(g.pct_reached_5r)}</td></tr>`).join('');
- document.getElementById('alerts').innerHTML=(s.alerts||[]).slice().reverse().map(a=>`<tr><td class=${a.level==='CRITICAL'?'bad':a.level==='WARNING'?'warn':''}>${a.level}</td><td style="text-align:left">${a.title}</td><td style="text-align:left">${a.detail||''}</td></tr>`).join('');
-}
-async function loadTrades(){const m=document.getElementById('tmode').value,s=document.getElementById('tsym').value.trim();
- const rows=await (await fetch('/api/trades?mode='+m+'&symbol='+encodeURIComponent(s))).json();
- document.getElementById('trades').innerHTML='<tr><th>Trade</th><th>Mode</th><th>Variant</th><th>Stock</th><th>Entry</th><th>Entry px</th><th>Exit px</th><th>Stop</th><th>Net</th><th>Net R</th><th>MFE R</th><th>Exit</th></tr>'+
- rows.slice().reverse().map(r=>`<tr><td><a href="#" onclick="showTrade('${r.trade_id}');return false">${r.trade_id}</a></td><td>${r.mode}</td><td>${r.variant}</td><td>${r.symbol}</td><td>${(r.entry_ts||'').slice(0,16).replace('T',' ')}</td><td>${f(r.entry_price)}</td><td>${f(r.exit_price)}</td><td>${f(r.initial_stop)}</td><td class=${r.net_pnl>0?'ok':'bad'}>${f(r.net_pnl)}</td><td>${f(r.net_r)}</td><td>${f(r.mfe_r)}</td><td>${r.exit_reason}</td></tr>`).join('')}
-async function showTrade(id){const r=await (await fetch('/api/trade/'+id)).json();const el=document.getElementById('tradedetail');el.style.display='block';el.textContent=JSON.stringify(r,null,2)}
-document.getElementById('replinks').innerHTML=['trades','by_stock','by_variant','by_entry_mode','by_exit_mode','by_time_window','market_conditions','filter_effectiveness'].map(n=>`<a href="/reports/${n}.csv">${n}</a>`).join(' · ')+' · <a href="/reports/summary.md">summary</a>';
-refresh();setInterval(refresh,3000);
-</script></body></html>"""

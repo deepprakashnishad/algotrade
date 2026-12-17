@@ -18,6 +18,11 @@ Design notes
   both fill and flip the position.
 - No blind retries: a new exit order is only placed after the previous one is
   confirmed terminal by the broker.
+- Overnight positions (CNC, bought shares only) keep all of this, plus: they are
+  saved on every change and restored by the next start, their stop order is
+  placed again each morning (orders are valid for one day), and nothing is sent
+  or judged on prices while the exchange is closed. An exit decided after the
+  close goes out at the next open.
 """
 
 from __future__ import annotations
@@ -25,16 +30,17 @@ from __future__ import annotations
 import enum
 import itertools
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 
+from .. import codec
 from ..alerts import Alert, Alerter, Level
 from ..clock import Clock
 from ..config import AppConfig, InstrumentConfig
 from ..latency import LatencyStats
 from ..marketdata.store import MarketDataStore
-from ..models import (BrokerOrder, BrokerPosition, Direction, Instrument, OrderRequest, OrderStatus, OrderType,
+from ..models import (CNC, MIS, BrokerOrder, BrokerPosition, Direction, Instrument, OrderRequest, OrderStatus, OrderType,
                       OrderUpdate, Side, Tick, TradeRecord)
 from ..risk.manager import RiskManager
 from ..strategy.base import PositionView, Signal
@@ -48,6 +54,7 @@ from .validation import (OrderRateLimiter, OrderValidationError, marketable_limi
 log = logging.getLogger("algotrade.execution")
 
 
+@codec.saved
 class PosState(str, enum.Enum):
     ENTERING = "ENTERING"
     OPEN = "OPEN"
@@ -76,6 +83,7 @@ class TrackedOrder:
     cancel_requested: bool = False
 
 
+@codec.saved
 @dataclass
 class ManagedPosition:
     pid: str
@@ -105,6 +113,22 @@ class ManagedPosition:
     exit_requested_ltp: float | None = None  # traded LTP when the exit decision was made
     stop_history: list[tuple[str, float, float, str]] = field(default_factory=list)
     latency: dict = field(default_factory=dict)
+    product: str = MIS
+    # Overnight only. ``day_base`` is the open P&L earlier days already counted, so
+    # the daily loss limit sees today's change. ``mark`` is the last price seen.
+    day: str = ""
+    day_base: float = 0.0
+    mark: float | None = None
+    high: float | None = None  # best and worst traded price while open, for the journal
+    low: float | None = None
+
+    def saw(self, price: float) -> None:
+        self.high = price if self.high is None else max(self.high, price)
+        self.low = price if self.low is None else min(self.low, price)
+
+    @property
+    def overnight(self) -> bool:
+        return self.product != MIS
 
     @property
     def open_qty(self) -> int:
@@ -169,6 +193,7 @@ class ExecutionEngine:
         self._ids = itertools.count(1)
         self.rejections: list[tuple[str, str]] = []  # (signal key, reason)
         self.closed_trades: list[TradeRecord] = []
+        self._next_mark_save = 0
 
     # ======================================================================
     # Queries
@@ -176,8 +201,22 @@ class ExecutionEngine:
     def active(self) -> list[ManagedPosition]:
         return [p for p in self.positions.values() if p.state is not PosState.CLOSED]
 
-    def has_live_orders(self) -> bool:
-        return any(not o.status.terminal for _, o in self._by_order.values())
+    def has_live_orders(self, product: str | None = None) -> bool:
+        return any(not o.status.terminal for p, o in self._by_order.values() if product in (None, p.product))
+
+    def market_open(self) -> bool:
+        return self.cfg.session.is_open(self.clock.now())
+
+    def _waiting_for_open(self, p: ManagedPosition) -> bool:
+        """Until the first price of today's session arrives, all we know is yesterday's
+        close or the pre-open auction price, and neither can be traded."""
+        if not p.overnight:
+            return False
+        return not (self.market_open() and self._traded_today(self.store.ticks.get(p.traded.token)))
+
+    def _traded_today(self, tick: Tick | None) -> bool:
+        return (tick is not None and tick.exchange_ts.date() == self.clock.now().date()
+                and self.cfg.session.is_open(tick.exchange_ts))
 
     def uncertain_orders(self) -> list[str]:
         """Orders the broker has not acknowledged within ack_timeout_s."""
@@ -187,16 +226,26 @@ class ExecutionEngine:
                 if not o.acked and not o.status.terminal and now - o.sent_ns > lim]
 
     def unrealized(self) -> float:
-        """Mark-to-market of open quantity at LTP, minus estimated round-trip charges."""
+        """Today's mark-to-market of open quantity at LTP, minus estimated round-trip
+        charges. A position held overnight counts from the last price of its previous day."""
         total = 0.0
         for p in self.active():
-            q = p.open_qty
             ltp = self.store.ltp(p.traded.token)
-            if q > 0 and ltp is not None:
-                gross = (ltp - p.entry_avg) * q * p.side.sign
-                chg = round_trip_charges(p.traded, p.side, q, p.entry_avg, ltp, self.cfg.charges).total
-                total += gross - chg
+            if ltp is None or self._waiting_for_open(p):
+                ltp = p.mark  # never judge it on a pre-open auction price
+            if p.open_qty > 0 and ltp is not None:
+                total += self._open_pnl(p, ltp) - p.day_base
         return total
+
+    def _open_pnl(self, p: ManagedPosition, price: float) -> float:
+        q = p.open_qty
+        chg = round_trip_charges(p.traded, p.side, q, p.entry_avg, price, self.cfg.charges,
+                                 delivery=self._delivery(p)).total
+        return (price - p.entry_avg) * q * p.side.sign - chg
+
+    def _delivery(self, p: ManagedPosition) -> bool:
+        """Zerodha charges CNC shares sold the day they were bought like intraday ones."""
+        return p.overnight and p.opened_at is not None and p.opened_at.date() != self.clock.now().date()
 
     def open_risk_and_exposure(self) -> tuple[float, float]:
         risk = exposure = 0.0
@@ -216,7 +265,7 @@ class ExecutionEngine:
                 out.append(PositionView(p.strategy, p.underlying.token, p.traded, p.direction, p.open_qty,
                                         p.entry_avg, p.tracker.stop if p.tracker else 0.0,
                                         p.tracker.target if p.tracker else None, p.state.value, p.pid,
-                                        p.entry_filled, p.opened_at))
+                                        p.entry_filled, p.opened_at, p.product))
         return out
 
     def tighten_stop(self, strategy: str, underlying_token: int, level: float, reason: str = "STRATEGY") -> bool:
@@ -269,6 +318,9 @@ class ExecutionEngine:
             raise SignalRejected("uncertain broker order state")
 
         traded, side, qty = self._resolve(sig, underlying, icfg, u_ltp, now)
+        if sig.product != MIS and not (sig.product == CNC and traded.token == underlying.token and side is Side.BUY):
+            raise SignalRejected(f"only bought shares can be held overnight, not {side.value} {sig.product} "
+                                 f"{traded.tradingsymbol}")
 
         t_ltp = self.store.ltp(traded.token)
         if t_ltp is None:
@@ -316,15 +368,16 @@ class ExecutionEngine:
         tag = self._tag(sig.strategy)
         if sig.limit_price is not None:
             req = OrderRequest(traded, side, qty, OrderType.LIMIT,
-                               round_to_tick(sig.limit_price, traded.tick_size, side.opposite), "MIS", tag)
+                               round_to_tick(sig.limit_price, traded.tick_size, side.opposite), sig.product, tag)
         elif self.ex.entry_order_type == "MARKET" and not traded.is_stock_option and sig.max_price is None:
-            req = OrderRequest(traded, side, qty, OrderType.MARKET, None, "MIS", tag, self.ex.market_protection_pct)
+            req = OrderRequest(traded, side, qty, OrderType.MARKET, None, sig.product, tag,
+                               self.ex.market_protection_pct)
         else:
             price = marketable_limit(t_ltp, side, traded.tick_size, self.ex.entry_limit_buffer_ticks)
             if sig.max_price is not None:
                 cap = round_to_tick(sig.max_price, traded.tick_size, side.opposite)
                 price = min(price, cap) if side is Side.BUY else max(price, cap)
-            req = OrderRequest(traded, side, qty, OrderType.LIMIT, price, "MIS", tag)
+            req = OrderRequest(traded, side, qty, OrderType.LIMIT, price, sig.product, tag)
         try:
             validate_order(req, self.cfg.risk.max_order_value, ref_price=t_ltp)
         except OrderValidationError as exc:
@@ -335,7 +388,7 @@ class ExecutionEngine:
         pos = ManagedPosition(
             pid=f"T{next(self._ids):04d}", strategy=sig.strategy, underlying=underlying, traded=traded,
             side=side, direction=sig.direction, signal=sig, requested_qty=qty, signal_traded_price=t_ltp,
-            tracker=tracker, tracker_ref=ref,
+            tracker=tracker, tracker_ref=ref, product=sig.product, day=now.date().isoformat(),
         )
         try:
             oid = self.broker.place_order(req)
@@ -417,6 +470,7 @@ class ExecutionEngine:
                 if pos.state is not PosState.EXITING:  # protective stop filled at the broker
                     pos.state = PosState.EXITING
                     pos.exit_reason = pos.exit_reason or "STOP"
+            self._save(pos)
         prev = order.status
         order.status = u.status
         order.message = u.status_message
@@ -455,6 +509,8 @@ class ExecutionEngine:
             else:
                 self.alerter.send(Alert(Level.CRITICAL if pos.exit_attempts >= 2 else Level.WARNING,
                                         f"Exit rejected: {pos.traded.tradingsymbol}", u.status_message))
+        elif u.status is OrderStatus.CANCELLED and self._waiting_for_open(pos):
+            log.info("%s order %s expired at the close; placed again at the next open", pos.pid, order.order_id)
         elif u.status is OrderStatus.CANCELLED and not order.cancel_requested:
             self.alerter.send(Alert(Level.WARNING, f"{'Protective stop' if order.protective else 'Exit'} for "
                                     f"{pos.traded.tradingsymbol} cancelled outside the app",
@@ -492,6 +548,8 @@ class ExecutionEngine:
             return
         if pos.tracker_ref is not PriceRef.TRADED and pos.traded.token != pos.underlying.token:
             return  # stop measured on another instrument: cannot be expressed as a broker SL
+        if self._waiting_for_open(pos):
+            return
         live = pos.live_exit
         if live is not None:
             if live.protective and not live.converted and live.quantity - live.filled != pos.open_qty \
@@ -502,7 +560,7 @@ class ExecutionEngine:
         trigger = self._stop_trigger(pos)
         tick = pos.traded.tick_size
         price = self._sl_limit(trigger, side, tick)
-        req = OrderRequest(pos.traded, side, pos.open_qty, OrderType.SL, price, "MIS", self._tag(pos.strategy),
+        req = OrderRequest(pos.traded, side, pos.open_qty, OrderType.SL, price, pos.product, self._tag(pos.strategy),
                            trigger_price=trigger)
         if not self.limiter.try_acquire(self.clock.monotonic_ns()):
             log.warning("%s protective stop delayed by order rate limit", pos.pid)
@@ -544,6 +602,7 @@ class ExecutionEngine:
 
     def _stop_moved(self, pos: ManagedPosition, old: float, reason: str) -> None:
         pos.stop_history.append((self.clock.now().isoformat(timespec="seconds"), old, pos.tracker.stop, reason))
+        self._save(pos)
         self._sync_protective(pos)
 
     # ======================================================================
@@ -551,10 +610,14 @@ class ExecutionEngine:
     # ======================================================================
     def on_tick(self, tick: Tick) -> None:
         for p in self.active():
+            if p.traded.token == tick.token and p.open_qty > 0 and not self._waiting_for_open(p):
+                p.saw(tick.ltp)
             if p.tracker is None or p.open_qty <= 0 or p.state is PosState.EXITING:
                 continue
             if p.ref_token != tick.token:
                 continue
+            if p.overnight and not (self.market_open() and self._traded_today(tick)):
+                continue  # pre-open auction prices and yesterday's close are not tradable
             old = p.tracker.stop
             p.tracker.update(tick.ltp)
             if p.tracker.stop != old:
@@ -576,6 +639,7 @@ class ExecutionEngine:
             if reason == "STOP":
                 pos.stop_hit_ns = self.clock.monotonic_ns()
             log.info("%s EXIT requested: %s", pos.pid, reason)
+            self._save(pos)
         elif reason.startswith("SQUAREOFF") or reason.startswith("STRATEGY"):
             pos.stop_hit_ns = 0  # an urgent exit overrides waiting for a triggered stop
         if pos.entry_live:
@@ -591,7 +655,7 @@ class ExecutionEngine:
             return
         need = pos.open_qty
         live = pos.live_exit
-        if need <= 0:
+        if need <= 0 or self._waiting_for_open(pos):
             return
         if live is not None:
             if live.cancel_requested:
@@ -657,10 +721,10 @@ class ExecutionEngine:
         pos.exit_attempts += 1
         price = self._exit_price(pos, side)
         if price is None:
-            req = OrderRequest(inst, side, qty, OrderType.MARKET, None, "MIS", self._tag(pos.strategy),
+            req = OrderRequest(inst, side, qty, OrderType.MARKET, None, pos.product, self._tag(pos.strategy),
                                self.ex.market_protection_pct)
         else:
-            req = OrderRequest(inst, side, qty, OrderType.LIMIT, price, "MIS", self._tag(pos.strategy))
+            req = OrderRequest(inst, side, qty, OrderType.LIMIT, price, pos.product, self._tag(pos.strategy))
         try:
             validate_order(req, float("inf"))  # never block an exit on order-value caps
         except OrderValidationError as exc:
@@ -704,7 +768,8 @@ class ExecutionEngine:
         pos.closed_at = self.clock.now()
         qty = pos.entry_filled
         gross = (pos.exit_avg - pos.entry_avg) * qty * pos.side.sign
-        charges = round_trip_charges(pos.traded, pos.side, qty, pos.entry_avg, pos.exit_avg, self.cfg.charges).total
+        charges = round_trip_charges(pos.traded, pos.side, qty, pos.entry_avg, pos.exit_avg, self.cfg.charges,
+                                     delivery=self._delivery(pos)).total
         net = gross - charges
         exit_slip = None
         if pos.exit_requested_ltp is not None:
@@ -720,7 +785,8 @@ class ExecutionEngine:
                                 "final_stop": pos.tracker.stop if pos.tracker else None,
                                 "token": pos.traded.token})
         self.closed_trades.append(rec)
-        self.risk.on_trade_closed(pos.closed_at, net, charges, rec)
+        self.forget_saved(pos)
+        self.risk.on_trade_closed(pos.closed_at, net - pos.day_base, charges, rec)
         log.info("%s CLOSED %s net %.2f (gross %.2f, charges %.2f)", pos.pid, pos.exit_reason, net, gross, charges)
         self.on_closed(pos, rec)
 
@@ -729,7 +795,10 @@ class ExecutionEngine:
     # ======================================================================
     def on_timer(self) -> None:
         now_ns = self.clock.monotonic_ns()
+        self._roll_overnight(now_ns)
         for p in self.active():
+            if self._waiting_for_open(p):
+                continue
             e = p.entry
             timeout = (p.signal.entry_timeout_s if p.signal and p.signal.entry_timeout_s else self.ex.entry_timeout_s)
             if e and not e.status.terminal and now_ns - e.sent_ns > timeout * 1e9:
@@ -801,8 +870,10 @@ class ExecutionEngine:
             if p.entry_live:
                 self._cancel(p.entry)
 
-    def flatten_all(self, reason: str) -> None:
+    def flatten_all(self, reason: str, overnight_too: bool = False) -> None:
         for p in self.active():
+            if p.overnight and not overnight_too:
+                continue
             if p.entry_filled == 0 and p.entry_live:
                 self._cancel(p.entry)
                 continue
@@ -835,9 +906,72 @@ class ExecutionEngine:
                                 f"net {bp.net_qty} @ {bp.avg_price:.2f}: {reason}"))
         return pos
 
-    def tracked_net(self) -> dict[int, int]:
+    # ======================================================================
+    # Positions held overnight
+    # ======================================================================
+    def _save(self, pos: ManagedPosition) -> None:
+        """Queued to the risk store's writer thread, so no disk I/O here."""
+        if not pos.overnight or pos.open_qty <= 0:
+            return
+        sig = replace(pos.signal, meta={}) if pos.signal else None
+        state = codec.dumps(replace(pos, entry=None, exits=[], signal=sig))
+        self.risk.store.save_position(self.cfg.mode, pos.pid, state)
+
+    def forget_saved(self, pos: ManagedPosition) -> None:
+        if pos.overnight:
+            self.risk.store.delete_position(self.cfg.mode, pos.pid)
+
+    def _roll_overnight(self, now_ns: int) -> None:
+        """Remember the last price, and on a new day restart the day's P&L from it."""
+        today = self.clock.now().date().isoformat()
+        save_marks = now_ns >= self._next_mark_save
+        for p in self.active():
+            if not p.overnight or p.open_qty <= 0:
+                continue
+            if p.day != today:
+                self._new_day(p, today)
+            ltp = self.store.ltp(p.traded.token)
+            if ltp is not None and not self._waiting_for_open(p):
+                p.mark = ltp
+            if save_marks:
+                self._save(p)
+        if save_marks:
+            self._next_mark_save = now_ns + 60_000_000_000
+
+    def _new_day(self, p: ManagedPosition, today: str) -> None:
+        p.day = today
+        p.day_base = self._open_pnl(p, p.mark if p.mark is not None else p.entry_avg)
+        p.exit_attempts = 0
+        self._save(p)
+
+    def load_saved(self) -> list[ManagedPosition]:
+        """Positions an earlier run held overnight. Nothing is managed until ``resume``."""
+        out = []
+        for pid, state in self.risk.store.open_positions(self.cfg.mode).items():
+            try:
+                out.append(codec.loads(state))
+            except (ValueError, KeyError, TypeError) as exc:
+                log.exception("saved position %s is unreadable", pid)
+                self.alerter.send(Alert(Level.CRITICAL, f"Cannot restore overnight position {pid}", repr(exc)))
+        last = max((int(p.pid[1:]) for p in out), default=0)
+        day = self.clock.now().date().isoformat()
+        self._ids = itertools.count(max(last, self.risk.store.last_trade_number(day)) + 1)
+        return out
+
+    def resume(self, pos: ManagedPosition) -> None:
+        """Manage a saved position again. Its stop order is placed once the market is open."""
+        if pos.state is not PosState.EXITING:
+            pos.state = PosState.OPEN
+        pos.stop_hit_ns = 0  # monotonic time of the previous process
+        self.positions[pos.pid] = pos
+        self.subscribe(pos.traded)
+        today = self.clock.now().date().isoformat()
+        if pos.day != today:
+            self._new_day(pos, today)
+
+    def tracked_net(self, product: str | None = None) -> dict[int, int]:
         net: dict[int, int] = {}
         for p in self.positions.values():
-            if p.open_qty:
+            if p.open_qty and product in (None, p.product):
                 net[p.traded.token] = net.get(p.traded.token, 0) + p.open_qty * p.side.sign
         return net

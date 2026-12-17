@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS trades (
     gross_pnl REAL, charges REAL, net_pnl REAL, exit_reason TEXT, slippage REAL,
     PRIMARY KEY (day, trade_id)
 );
+CREATE TABLE IF NOT EXISTS open_positions (  -- held overnight; restored at the next start
+    run_mode TEXT NOT NULL, pid TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY (run_mode, pid)
+);
 """
 
 
@@ -79,6 +82,18 @@ class RiskStore:
             cols = [c[0] for c in cur.description]
             return [dict(zip(cols, r)) for r in cur.fetchall()]
 
+    def open_positions(self, run_mode: str) -> dict[str, str]:
+        """pid -> saved state (see ``codec``)."""
+        with self._lock:
+            return dict(self._db.execute("SELECT pid, state FROM open_positions WHERE run_mode=? ORDER BY pid",
+                                         (run_mode,)).fetchall())
+
+    def last_trade_number(self, day: str) -> int:
+        """Highest number in this day's trade ids, so a restart doesn't reuse (and overwrite) them."""
+        with self._lock:
+            ids = [r[0] for r in self._db.execute("SELECT trade_id FROM trades WHERE day=?", (day,))]
+        return max((int(i[1:]) for i in ids if i[1:].isdigit()), default=0)
+
     # ---- writes -----------------------------------------------------------
     def save(self, s: DailyState, sync: bool = False) -> None:
         snapshot = DailyState(**asdict(s))
@@ -89,6 +104,12 @@ class RiskStore:
 
     def journal(self, day: str, rec) -> None:
         self._q.put(("trade", (day, rec)))
+
+    def save_position(self, run_mode: str, pid: str, state: str) -> None:
+        self._q.put(("position", (run_mode, pid, state)))
+
+    def delete_position(self, run_mode: str, pid: str) -> None:
+        self._q.put(("position", (run_mode, pid, None)))
 
     def flush(self) -> None:
         done = threading.Event()
@@ -121,6 +142,13 @@ class RiskStore:
                  r.exit_reason, r.slippage),
             )
 
+    def _write_position(self, run_mode: str, pid: str, state: str | None) -> None:
+        with self._lock:
+            if state is None:
+                self._db.execute("DELETE FROM open_positions WHERE run_mode=? AND pid=?", (run_mode, pid))
+            else:
+                self._db.execute("INSERT OR REPLACE INTO open_positions VALUES(?,?,?)", (run_mode, pid, state))
+
     def _run(self) -> None:
         while True:
             kind, payload = self._q.get()
@@ -129,6 +157,8 @@ class RiskStore:
                     self._write_state(payload)
                 elif kind == "trade":
                     self._write_trade(*payload)
+                elif kind == "position":
+                    self._write_position(*payload)
                 elif kind == "flush":
                     payload.set()
             except Exception:  # pragma: no cover - logged, never crash the writer

@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 
 from ..clock import Clock
-from ..models import (BrokerOrder, BrokerPosition, Instrument, OrderRequest, OrderStatus, OrderType, OrderUpdate, Side,
+from ..models import (CNC, MIS, BrokerOrder, BrokerPosition, Instrument, OrderRequest, OrderStatus, OrderType, OrderUpdate, Side,
                       Tick)
 from .broker import BrokerError
 
@@ -46,7 +46,7 @@ class PaperBroker:
         self._ids = itertools.count(1)
         self.orders: dict[str, _PaperOrder] = {}
         self._updates: list[OrderUpdate] = []
-        self._pos: dict[int, list] = {}  # token -> [instrument, net_qty, buy_val, buy_qty, sell_val, sell_qty]
+        self._pos: dict[tuple[int, str], list] = {}  # (token, product) -> [instrument, net_qty, buy_val, buy_qty, sell_val, sell_qty]
         # failure injection (tests / drills)
         self.reject_next: list[str] = []
         self.fills_enabled = True
@@ -116,11 +116,11 @@ class PaperBroker:
         if self.fail_positions:
             raise BrokerError("simulated positions API failure")
         out = []
-        for inst, net, bv, bq, sv, sq in self._pos.values():
+        for (_, product), (inst, net, bv, bq, sv, sq) in self._pos.items():
             closed = min(bq, sq)
             realised = (sv / sq - bv / bq) * closed if closed else 0.0
             avg = (bv / bq if net > 0 else sv / sq) if net else 0.0
-            out.append(BrokerPosition(inst, net, avg, "MIS", realised, self._ltp(inst.token) or 0.0))
+            out.append(BrokerPosition(inst, net, avg, product, realised, self._ltp(inst.token) or 0.0))
         return out
 
     def ltp(self, instruments: list[Instrument]) -> dict[int, float]:
@@ -162,11 +162,11 @@ class PaperBroker:
         o.filled += qty
         o.value += qty * px
         o.status = OrderStatus.COMPLETE if o.remaining == 0 else OrderStatus.PARTIAL
-        self._book(o.req.instrument, side, qty, px)
+        self._book(o.req.instrument, side, qty, px, o.req.product)
         self._emit(o)
 
-    def _book(self, inst: Instrument, side: Side, qty: int, px: float) -> None:
-        p = self._pos.setdefault(inst.token, [inst, 0, 0.0, 0, 0.0, 0])
+    def _book(self, inst: Instrument, side: Side, qty: int, px: float, product: str = MIS) -> None:
+        p = self._pos.setdefault((inst.token, product), [inst, 0, 0.0, 0, 0.0, 0])
         p[1] += side.sign * qty
         if side is Side.BUY:
             p[2] += qty * px
@@ -175,10 +175,21 @@ class PaperBroker:
             p[4] += qty * px
             p[5] += qty
 
-    def set_position(self, inst: Instrument, net_qty: int, avg: float) -> None:
+    def end_of_day(self) -> None:
+        """Every order is valid for one day, like at Zerodha: the rest is cancelled at the close."""
+        for o in self.orders.values():
+            if not o.status.terminal:
+                o.status, o.message = OrderStatus.CANCELLED, "day order expired at the close"
+                self._emit(o)
+
+    def restore_position(self, inst: Instrument, net_qty: int, avg: float) -> None:
+        """Put back a position held overnight: this broker only exists in memory."""
+        self.set_position(inst, net_qty, avg, CNC)
+
+    def set_position(self, inst: Instrument, net_qty: int, avg: float, product: str = MIS) -> None:
         """Seed a position (e.g. to simulate a restart with an open trade)."""
         side = Side.BUY if net_qty > 0 else Side.SELL
-        self._book(inst, side, abs(net_qty), avg)
+        self._book(inst, side, abs(net_qty), avg, product)
 
     def _get(self, oid: str) -> _PaperOrder:
         if oid not in self.orders:
