@@ -39,6 +39,7 @@ from ..alerts import Alert, Alerter, Level
 from ..clock import Clock
 from ..config import AppConfig, InstrumentConfig
 from ..latency import LatencyStats
+from ..market_sessions import NO_GATE, EntryGate
 from ..marketdata.store import MarketDataStore
 from ..models import (CNC, MIS, BrokerOrder, BrokerPosition, Direction, Instrument, OrderRequest, OrderStatus, OrderType,
                       OrderUpdate, Side, Tick, TradeRecord)
@@ -192,6 +193,8 @@ class ExecutionEngine:
         self._seen_signals: set[str] = set()
         self._ids = itertools.count(1)
         self.rejections: list[tuple[str, str]] = []  # (signal key, reason)
+        self.on_rejected: Callable[[Signal, str], None] = lambda sig, reason: None
+        self.gates: dict[str, EntryGate] = {}  # strategy -> the market sessions it may enter in
         self.closed_trades: list[TradeRecord] = []
         self._next_mark_save = 0
 
@@ -236,6 +239,27 @@ class ExecutionEngine:
             if p.open_qty > 0 and ltp is not None:
                 total += self._open_pnl(p, ltp) - p.day_base
         return total
+
+    def position_rows(self) -> list[dict]:
+        """Open positions of every strategy, for display. ``pnl`` counts from the entry, after
+        estimated round-trip charges. ``stop_on`` is set when stop and target are prices of
+        another instrument, such as the index behind an option."""
+        out = []
+        for p in self.active():
+            price = self.store.ltp(p.traded.token)
+            if price is None or self._waiting_for_open(p):
+                price = p.mark
+            filled = p.open_qty > 0
+            ref = p.underlying if p.tracker_ref is PriceRef.UNDERLYING else p.traded
+            out.append({
+                "id": p.pid, "strategy": p.strategy, "symbol": p.traded.tradingsymbol, "side": p.side.value,
+                "qty": p.open_qty, "state": p.state.value, "overnight": p.overnight,
+                "entry_price": round(p.entry_avg, 2) if p.entry_filled else None, "ltp": price,
+                "pnl": round(self._open_pnl(p, price), 2) if filled and price is not None else None,
+                "stop": p.tracker.stop if p.tracker else None, "target": p.tracker.target if p.tracker else None,
+                "stop_on": ref.tradingsymbol if ref.token != p.traded.token else None,
+                "opened_at": p.opened_at.isoformat(timespec="seconds") if p.opened_at else None})
+        return out
 
     def _open_pnl(self, p: ManagedPosition, price: float) -> float:
         q = p.open_qty
@@ -298,6 +322,7 @@ class ExecutionEngine:
         except SignalRejected as exc:
             self.rejections.append((sig.key, str(exc)))
             log.info("signal %s rejected: %s", sig.key, exc)
+            self.on_rejected(sig, str(exc))
             return None, str(exc)
 
     def _enter(self, sig: Signal) -> ManagedPosition:
@@ -306,6 +331,9 @@ class ExecutionEngine:
         self._seen_signals.add(sig.key)
         now = self.clock.now()
         mono = self.clock.monotonic_ns()
+        closed = self._gate(sig.strategy).blocked(now)
+        if closed:
+            raise SignalRejected(closed)
 
         underlying = self.store.instruments.get(sig.token)
         if underlying is None:
@@ -411,6 +439,9 @@ class ExecutionEngine:
         log.info("%s ENTRY %s %s x%d @ %s (%s)", pos.pid, side.value, traded.tradingsymbol, qty,
                  req.price or "MKT", sig.reason)
         return pos
+
+    def _gate(self, strategy: str) -> EntryGate:
+        return self.gates.get(strategy, NO_GATE)
 
     def _resolve(self, sig: Signal, underlying: Instrument, icfg: InstrumentConfig | None, u_ltp: float,
                  now: datetime) -> tuple[Instrument, Side, int]:
@@ -805,6 +836,13 @@ class ExecutionEngine:
                 if not e.cancel_requested or now_ns - e.last_action_ns > timeout * 1e9:
                     log.info("%s entry timed out with %d/%d filled; cancelling rest", p.pid, e.filled, e.quantity)
                     self._cancel(e)
+            elif e and not e.status.terminal and not e.cancel_requested:
+                ended = self._gate(p.strategy).expired(self.clock.now())
+                if ended:  # shares already bought are kept and managed as usual
+                    log.info("%s entry order cancelled with %d/%d filled: %s", p.pid, e.filled, e.quantity, ended)
+                    self._cancel(e)
+                    if e.cancel_requested and p.signal is not None:
+                        self.on_rejected(p.signal, f"{ended}, order cancelled with {e.filled} filled")
             live = p.live_exit
             if live and live.protective and not live.acked and now_ns - live.sent_ns > self.ex.protective_verify_s * 1e9:
                 self._verify_protective(p, live)

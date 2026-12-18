@@ -316,7 +316,7 @@ def test_later_prices_never_change_earlier_trades(market):
     done = [t for t in full if datetime.fromisoformat(t["exit_ts"]) < cut]
     assert len(done) > 5
     for t in part + done:
-        del t["sample"], t["details"]["sample"]  # which days are out of sample depends on the period
+        del t["sample"]  # which days are out of sample depends on the period
     assert part[:len(done)] == done
 
 
@@ -406,6 +406,23 @@ def test_paper_trades_are_journalled(app):
     assert t["mae_r"] == -0.5 and t["mfe_r"] >= 3.1 and t["net_r"] < t["gross_r"]
     assert json.loads(t["details"])["reason"] == "why not"
     assert json.loads(t["timeframes"]) == {"EXECUTION": str(DEFAULT_PROFILES["intraday"].execution)}
+
+
+def test_the_live_state_shows_stocks_and_positions_of_any_strategy(app):
+    role = app.app.snapshot()["strategies"]["mine:intraday"]["watched"][0]["candles"]["EXECUTION"]
+    assert role == {"count": 0, "need": 0, "start": None, "close": None}
+    open_trade(app, RELIANCE, 2500, target=Target(points=30))
+    app.tick(RELIANCE, 2510)
+    s = app.app.snapshot()
+    (p,) = s["positions"]
+    assert (p["strategy"], p["symbol"], p["side"], p["qty"] > 0) == ("mine:intraday", "RELIANCE", "BUY", True)
+    assert (p["entry_price"], p["stop"], p["target"], p["ltp"], p["stop_on"]) == (2500, 2490, 2530, 2510, None)
+    assert 0 < p["pnl"] < 10 * p["qty"]  # after estimated charges
+    assert p["pnl"] == s["unrealized"]  # opened today, so the same as today's change
+    watched = {w["symbol"]: w for w in s["strategies"]["mine:intraday"]["watched"]}
+    assert watched["RELIANCE"]["in_position"] and not watched["INFY"]["in_position"]
+    assert watched["RELIANCE"]["ltp"] == 2510
+    json.dumps(s, default=str)
 
 
 def test_a_strategy_with_its_own_journal_is_not_written_twice(app, monkeypatch):

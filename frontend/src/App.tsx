@@ -4,9 +4,11 @@ import { Badge, Dialogs, Notice } from "./components/ui";
 import { clock, countdown, words } from "./format";
 import { Alerts } from "./pages/Alerts";
 import { Live } from "./pages/Live";
+import { Opportunities } from "./pages/Opportunities";
 import { Overview } from "./pages/Overview";
 import { Performance } from "./pages/Performance";
 import { Replays } from "./pages/Replays";
+import { Scanners } from "./pages/Scanners";
 import { Settings } from "./pages/Settings";
 import { Trades } from "./pages/Trades";
 import { href, useRoute } from "./router";
@@ -15,6 +17,8 @@ import { useTheme, type Theme } from "./theme";
 const PAGES: Record<string, [title: string, page: (p: { params: Record<string, string> }) => ReactNode]> = {
   overview: ["Overview", Overview],
   live: ["Live", Live],
+  scanners: ["Scanners", Scanners],
+  opportunities: ["Opportunities", Opportunities],
   trades: ["Trades", Trades],
   performance: ["Performance", Performance],
   replay: ["Replay", Replays],

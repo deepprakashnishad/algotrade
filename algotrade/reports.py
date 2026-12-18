@@ -70,6 +70,7 @@ def metrics(rows: list[dict]) -> dict:
         "win_rate": _f(len(wins) / n), "gross_win_rate": _f(sum(1 for g in gross if round(g, 2) > 0) / n),
         "gross_pnl": _f(sum(gross)), "net_pnl": _f(sum(net)), "charges": _f(charges),
         "total_net_r": _f(sum(nr)), "total_gross_r": _f(sum(gr)),
+        "avg_win_rs": _f(gp / len(wins)) if wins else None, "avg_loss_rs": _f(-gl / len(losses)) if losses else None,
         "avg_win_r": _f(statistics.mean(win_r)) if win_r else None,
         "avg_loss_r": _f(statistics.mean(loss_r)) if loss_r else None,
         "realized_rr": _f(statistics.mean(win_r) / abs(statistics.mean(loss_r))) if win_r and loss_r else None,
@@ -105,6 +106,29 @@ def _time_bucket(r: dict) -> str:
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
+def _month(r: dict) -> str:
+    return (r.get("trading_date") or "unknown")[:7]
+
+
+def _direction(r: dict) -> str:
+    return {"BUY": "Long", "SELL": "Short"}.get(r.get("direction"), "unknown")
+
+
+def _session(r: dict) -> str:
+    """The market session of the actual entry. Trades from before sessions were recorded stay
+    apart: which sessions applied then isn't known."""
+    return r.get("entry_session") or "not recorded"
+
+
+def by_session(rows: list[dict], key=_session) -> list[dict]:
+    """Groups in the order of the day."""
+    first: dict = {}
+    for r in rows:
+        t = (r.get("entry_ts") or "")[11:19]
+        first[str(key(r))] = min(first.get(str(key(r)), t), t)
+    return sorted(group_metrics(rows, key), key=lambda g: first[str(g["group"])])
+
+
 def strategy_label(r: dict) -> str:
     """One strategy on one profile, and the candles it used: results of different
     timeframes are never mixed."""
@@ -114,7 +138,8 @@ def strategy_label(r: dict) -> str:
     except ValueError:
         tfs = {}
     parts = [r.get("strategy_id") or "unknown", r.get("profile"),
-             "/".join(tfs[x] for x in ("TREND", "PULLBACK", "EXECUTION") if x in tfs)]
+             "/".join(tfs[x] for x in ("TREND", "PULLBACK", "EXECUTION") if x in tfs),
+             f"then {tfs['FALLBACK']}" if "FALLBACK" in tfs else None]
     return " ".join(p for p in parts if p)
 
 
@@ -167,8 +192,8 @@ def _csv(rows: list[dict], columns: list[str]) -> str:
     return buf.getvalue()
 
 
-REPORTS = ("trades", "by_strategy", "by_stock", "by_variant", "by_entry_mode", "by_exit_mode", "by_time_window",
-           "market_conditions", "filter_effectiveness")
+REPORTS = ("trades", "by_strategy", "by_stock", "by_variant", "by_entry_mode", "by_exit_mode", "by_time_window", "by_session", "by_month",
+           "by_direction", "market_conditions", "filter_effectiveness")
 
 
 def build(rows: list[dict], name: str) -> list[dict]:
@@ -194,6 +219,12 @@ def build(rows: list[dict], name: str) -> list[dict]:
                              lambda r: (r["mode"], r["exit_mode"]))
     if name == "by_time_window":
         return group_metrics(baseline, lambda r: (r["mode"], _time_bucket(r)))
+    if name == "by_session":
+        return by_session(baseline, lambda r: (r["mode"], _session(r)))
+    if name == "by_month":
+        return group_metrics(baseline, lambda r: (r["mode"], _month(r)))
+    if name == "by_direction":
+        return group_metrics(baseline, lambda r: (r["mode"], _direction(r)))
     if name == "market_conditions":
         return group_metrics(baseline, lambda r: (r["mode"], _market_bucket(r)))
     if name == "filter_effectiveness":
@@ -242,6 +273,9 @@ def summary_markdown(rows: list[dict], title: str = "Trading report", run: dict 
               "executions (paper broker in paper mode).",
               f"Samples under {MIN_SAMPLE} trades are early screening only and prove nothing about profitability.",
               "Realized R:R (average win / average loss) is not the theoretical target.", ""]
+    if (run or {}).get("index_points"):
+        lines += ["**Index points, not money.** An index can't be bought: the trades follow the index level, one unit "
+                  "each, without charges. Any instrument that can be traded instead has charges and other prices.", ""]
     if not rows:
         lines += ["**No trades.** The CSV files contain only their column headers.", ""]
     sections = sorted({(("REAL", "SHADOW", "REPLAY").index(r["mode"]), strategy_label(r)) for r in rows})
@@ -282,7 +316,8 @@ SUMMARY_COLUMNS = (
     "symbol", "trading_date", "signal_ts", "entry_ts", "exit_ts", "entry_mode", "exit_mode", "qty",
     "theoretical_entry", "entry_price", "exit_price", "initial_stop", "final_stop", "initial_risk", "gross_pnl",
     "charges", "net_pnl", "gross_r", "net_r", "mfe_r", "mae_r", "exit_reason", "duration_s", "reached_1r",
-    "reached_2r", "reached_3r", "reached_4r", "reached_5r", "entry_slippage", "exit_slippage", "ambiguous", "direction")
+    "reached_2r", "reached_3r", "reached_4r", "reached_5r", "entry_slippage", "exit_slippage", "ambiguous", "direction",
+    "signal_session", "entry_session", "exit_session")
 
 
 def _columns(db) -> list[str]:
@@ -348,4 +383,7 @@ def performance(db, where: dict, variant: str) -> dict:
             "by_strategy": group_metrics(mine, strategy_label),
             "by_symbol": group_metrics(mine, lambda r: r["symbol"]),
             "by_exit_reason": group_metrics(mine, lambda r: r["exit_reason"]),
-            "by_time": group_metrics(mine, _time_bucket)}
+            "by_time": group_metrics(mine, _time_bucket),
+            "by_session": by_session(mine),
+            "by_month": group_metrics(mine, _month),
+            "by_direction": group_metrics(mine, _direction)}

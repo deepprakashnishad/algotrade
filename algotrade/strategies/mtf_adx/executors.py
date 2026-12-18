@@ -20,6 +20,7 @@ from ...codec import saved
 from ...config import ChargesConfig
 from ...execution.charges import round_trip_charges
 from ...execution.validation import round_to_tick
+from ...market_sessions import NO_GATE, EntryGate
 from ...models import Direction, Instrument, Side
 from ...strategy.stops import FixedStop, PriceRef, Target
 
@@ -125,10 +126,11 @@ class VirtualBook:
     real = False
 
     def __init__(self, charges: ChargesConfig, slippage_ticks: int,
-                 on_closed: Callable[[int, ClosedInfo], None]):
+                 on_closed: Callable[[int, ClosedInfo], None], gate: EntryGate = NO_GATE):
         self.charges = charges
         self.slip = slippage_ticks
         self.on_closed = on_closed
+        self.gate = gate  # the market sessions entries are allowed in
         self.pos: dict[int, _VPos] = {}
 
     def _slip(self, inst: Instrument) -> float:
@@ -137,6 +139,9 @@ class VirtualBook:
     def submit(self, r: EntryRequest) -> tuple[bool, str]:
         if r.token in self.pos:
             return False, "shadow position already exists"
+        closed = self.gate.blocked(r.now)
+        if closed:
+            return False, closed
         v = _VPos(r, stop=r.stop)
         self.pos[r.token] = v
         if r.limit_price is None:
@@ -165,7 +170,7 @@ class VirtualBook:
         v = self.pos.get(token)
         if v is None or v.status != "PENDING":
             return
-        if v.expires and now >= v.expires:
+        if (v.expires and now >= v.expires) or self.gate.expired(now):
             self.cancel_entry(token)
             return
         if price <= v.req.limit_price:

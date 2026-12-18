@@ -60,7 +60,7 @@ export function Filters({ params, set, trades, children }: {
         options={symbols.map((s) => [s, s])} />
       {!params.run && (strategies.length > 1 || params.strategy) && (
         <Select label="Strategy" value={params.strategy ?? ""} any="All strategies" onChange={(v) => set({ strategy: v, variant: "" })}
-          options={strategies.map((s) => [s.id, strategyName(s.id, config)])} />
+          options={strategies.filter((s, i) => strategies.findIndex((x) => x.id === s.id) === i).map((s) => [s.id, strategyName(s.id, config)])} />
       )}
       {hasVariants && (
         <Select label="Variant" value={params.variant ?? ""} any={trades ? "All variants" : undefined}

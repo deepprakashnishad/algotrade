@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime, time
 from pathlib import Path
 
+from .market_sessions import MarketSessions, MarketSessionsConfig
 from .timeframes import DEFAULT_PROFILES, parse_profile
 
 SUPPORTED_TIMEFRAMES = (1, 2, 3, 5, 15, 30, 60)
@@ -147,6 +148,7 @@ class AppConfig:
     warmup_days: int = 5
     candle_history: int = 500
     session: SessionConfig = field(default_factory=SessionConfig)
+    market_sessions: MarketSessionsConfig = field(default_factory=MarketSessionsConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     paper: PaperConfig = field(default_factory=PaperConfig)
@@ -160,6 +162,9 @@ class AppConfig:
     @property
     def is_live(self) -> bool:
         return self.mode == "live"
+
+    def sessions(self) -> MarketSessions:
+        return MarketSessions(self.market_sessions, self.session.market_open, self.session.market_close)
 
     def validate(self) -> "AppConfig":
         s, r, e = self.session, self.risk, self.execution
@@ -199,7 +204,26 @@ class AppConfig:
                 raise ConfigError(f"{inst.symbol}: unsupported timeframes {bad}; use {SUPPORTED_TIMEFRAMES}")
             if inst.quantity < 1:
                 raise ConfigError(f"{inst.symbol}: quantity must be >= 1")
+        for sc in self.strategies:
+            if not isinstance(sc.get("replay_only", False), bool):
+                raise ConfigError(f"{sc.get('name')}: replay_only must be true or false")
+        self._check_market_sessions()
         return self
+
+    def _check_market_sessions(self) -> None:
+        from .strategy.instances import selected_profiles  # it needs this module
+
+        try:
+            sessions = self.sessions()
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        for sc in self.strategies:
+            if "allowed_sessions" in sc:
+                try:
+                    sessions.check_entry(sc, {**DEFAULT_PROFILES, **self.trading_profiles},
+                                         selected_profiles(sc.get("params", {})))
+                except ValueError as exc:
+                    raise ConfigError(f"{sc.get('name')}: {exc}") from None
 
 
 def _minus_minutes(t: time, minutes: int) -> time:
@@ -232,6 +256,7 @@ def config_from_dict(raw: dict) -> AppConfig:
     raw = dict(raw)
     sections = {
         "session": SessionConfig,
+        "market_sessions": MarketSessionsConfig,
         "risk": RiskConfig,
         "execution": ExecutionConfig,
         "paper": PaperConfig,

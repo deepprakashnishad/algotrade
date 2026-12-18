@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
-from ..clock import at
+from ..clock import IST, at
 from ..models import Candle, Tick
 from ..timeframes import DAY_MIN, MONTH_MIN, WEEK_MIN
 
@@ -50,7 +50,7 @@ def bucket_end(start: datetime, timeframe: int, session_close: time = SESSION_CL
     elif timeframe == MONTH_MIN:
         last = (last.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
         last -= timedelta(days=max(0, last.weekday() - 4))
-    close = at(last, session_close.strftime("%H:%M"))
+    close = datetime.combine(last, session_close, IST)
     return close if timeframe >= DAY_MIN else min(start + timedelta(minutes=timeframe), close)
 
 
@@ -60,8 +60,8 @@ def candle_end(c: Candle) -> datetime:
 
 def bucket_start(ts: datetime, timeframe: int, session_open: time, session_close: time) -> datetime | None:
     """Start of the candle containing ``ts``; None outside the session."""
-    day_open = at(ts.date(), session_open.strftime("%H:%M"))
-    day_close = at(ts.date(), session_close.strftime("%H:%M"))
+    day_open = datetime.combine(ts.date(), session_open, IST)
+    day_close = datetime.combine(ts.date(), session_close, IST)
     if ts < day_open or ts >= day_close:
         return None
     if timeframe >= DAY_MIN:

@@ -33,7 +33,10 @@ Decisions made where the spec left room. Each one can be changed. They are liste
 
 23a. **Overnight holding** is limited to paper mode and replay. A live position would have no protective stop at the broker overnight (see [timeframes.md](timeframes.md)).
 23b. **Long-term entries:** "the candle immediately after the setup" is the next trading day, inside its entry window. The spec was written for 2m candles, so this is configurable (`setup_valid_candles`, `setup_low_invalidates` and the entry window, per profile).
-23d. **Replay of other strategies** applies no account-level limits and gives tick strategies two prices per bar (see [adding-a-strategy.md](adding-a-strategy.md)).
+23d. **Replay of other strategies** applies no account-level limits and gives tick strategies two prices per bar, plus the breakout levels they name (see [adding-a-strategy.md](adding-a-strategy.md)).
+23e. **Traffic Light** has its own list of assumptions and open questions in [traffic-light.md](traffic-light.md). Its rules come from the owner's specification; none could be checked against the original video.
+23f. **Market sessions** restrict entries only, and only for strategies that ask for it. An entry belongs to the session in which the order is sent. A plain list never applies to swing or long-term (see [market-sessions.md](market-sessions.md)).
+23g. **Trend Pullback** lists its interpretations in [trend-pullback.md](trend-pullback.md#where-the-specification-left-room).
 23c. **Exits decided at 15:30** for swing and long-term are filled at the next open, not at the closing price.
 
 ## Things I could not verify

@@ -2,7 +2,7 @@ import { useConfig } from "../api";
 import { Badge, Loaded, Notice, Panel } from "../components/ui";
 import { num, words } from "../format";
 import { plain, replayProblem, setupRule, tfText } from "../labels";
-import type { Settings as Values } from "../types";
+import type { Settings as Values, StrategyInfo } from "../types";
 
 const text = (v: unknown) =>
   typeof v === "boolean" ? (v ? "Yes" : "No")
@@ -23,6 +23,16 @@ const List = ({ title, values }: { title: string; values: Values }) => (
   </Panel>
 );
 
+/** The market sessions a strategy may open positions in, on the profiles it runs on. */
+export function sessionsText(s: StrategyInfo): string {
+  const each = s.profiles.map((p) => {
+    const allowed = s.allowed_sessions?.[p];
+    return [p, !allowed ? "All sessions" : allowed.map(words).join(", ") || "No session"] as const;
+  });
+  const [first] = each;
+  return each.every(([, x]) => x === first?.[1]) ? first?.[1] ?? "–" : each.map(([p, x]) => `${words(p)}: ${x}`).join(" · ");
+}
+
 export function Settings() {
   return (
     <>
@@ -30,12 +40,13 @@ export function Settings() {
       <Notice>Read only. To change something, edit <code>config.toml</code> and restart. <code>docs/config.md</code> explains every setting.</Notice>
       <Loaded query={useConfig()}>{(c) => (
         <>
-          <Panel title="Strategies" note="Everything runs at the same time, with one position per stock">
+          <Panel title="Strategies" note="All of them trade at the same time, with one position per stock, except those marked replay only">
             <div className="table-wrap" tabIndex={0} role="region" aria-label="Strategies"><table>
-              <thead><tr><th>Strategy</th><th>Version</th><th>Runs on</th></tr></thead>
+              <thead><tr><th>Strategy</th><th>Version</th><th>Runs on</th><th>New positions in</th></tr></thead>
               <tbody>{c.strategies.map((s) => (
-                <tr key={s.name}><td>{words(s.name)}</td><td>{s.version}</td>
-                  <td>{s.profiles.map((p) => `${words(p)} (${s.choices[p].map(tfText).join("; ")})`).join(" · ")}</td></tr>
+                <tr key={s.name}><td>{words(s.name)} {s.replay_only && <Badge>Replay only</Badge>}</td><td>{s.version}</td>
+                  <td>{s.profiles.map((p) => `${words(p)} (${s.choices[p].map(tfText).join("; ")})`).join(" · ")}</td>
+                  <td>{sessionsText(s)}</td></tr>
               ))}</tbody>
             </table></div>
           </Panel>
@@ -68,6 +79,7 @@ export function Settings() {
           <div className="grid">
             <List title="Risk limits" values={c.risk} />
             <List title="Session" values={c.session} />
+            {c.market_sessions && <List title="Market sessions" values={Object.fromEntries(c.market_sessions.sessions.map((s) => [s.name, `${s.start}–${s.end}`]))} />}
             <List title="Strategy" values={c.strategy} />
             <List title="Execution" values={c.execution} />
             <List title="Filters" values={c.filters} />

@@ -30,6 +30,7 @@ export function Performance({ params }: { params: Values }) {
       <h1>Performance</h1>
       <Filters params={{ ...params, variant }} set={set} />
       {simulated && <Notice>{simulated}</Notice>}
+      {run?.index_points && <Notice tone="warning">This run followed an index in points, without charges. An index can't be bought, so rupee amounts are points.</Notice>}
       {run?.data_label === "SYNTHETIC" && (
         <Notice tone="warning">This run used synthetic data. It says nothing about how the strategy does in a real market.</Notice>
       )}
@@ -56,6 +57,9 @@ export function Performance({ params }: { params: Values }) {
               <Panel title="By stock"><GroupTable name="Stock" rows={p.by_symbol} /></Panel>
               <div className="grid">
                 <Panel title="By entry time" note="Half-hour blocks"><GroupTable name="From" rows={p.by_time} /></Panel>
+                {!!p.by_session?.length && <Panel title="By market session" note="The session of the actual entry"><GroupTable name="Session" rows={p.by_session} label={words} /></Panel>}
+                {!!p.by_direction?.length && <Panel title="Long and short"><GroupTable name="Direction" rows={p.by_direction} /></Panel>}
+                {!!p.by_month?.length && <Panel title="By month"><GroupTable name="Month" rows={p.by_month} /></Panel>}
                 <Panel title="By exit reason"><GroupTable name="Exit reason" rows={p.by_exit_reason} label={words} /></Panel>
               </div>
             </>

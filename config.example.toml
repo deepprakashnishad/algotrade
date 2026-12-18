@@ -18,6 +18,16 @@ square_off_confirm_timeout_s = 120
 # when this was written, so it is intentionally empty).
 holidays = []
 
+# Parts of the day that a strategy's entries can be limited to with allowed_sessions
+# (docs/market-sessions.md). These are the defaults; start is included, end is not.
+[market_sessions]
+enabled = true                 # false: no strategy is limited
+cancel_unfilled_entries = true # cancel an entry order still waiting when its session ends
+[market_sessions.sessions]
+opening = { start = "09:15", end = "11:00" }
+mid = { start = "11:00", end = "12:30" }
+closing = { start = "12:30", end = "15:30" }
+
 [risk]
 max_trades_per_day = 40        # across all stocks (each stock also has its own 10-trade test quota)
 max_daily_loss = 500           # rupees, net of charges, realized + open MTM. Persists across restarts.
@@ -59,6 +69,7 @@ partial_fill_ratio = 1.0
 [[strategies]]
 name = "mtf_adx_pullback"
 class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
+# allowed_sessions = ["opening", "closing"]   # new entries only then; leave out for the whole day
 
 [strategies.params]
 first_entry = "09:30"
@@ -116,6 +127,76 @@ watchlist = [
 # filters = ["A", "H"]
 # entry_mode = "LIVE_BREAK"        # LIVE_BREAK | CLOSE_CONFIRMATION | CONFIRM_AND_RETEST
 # exit_mode = "EXTEND_3R_5R"       # EXTEND_3R_5R | FIXED_3R | FIXED_4R | FIXED_5R | PROGRESSIVE | EXTEND_PROTECT_1R
+
+# ---------------------------------------------------------------------------
+# Traffic Light (docs/traffic-light.md): remove the "# " to use it
+# ---------------------------------------------------------------------------
+# [[strategies]]
+# name = "traffic_light"
+# class = "algotrade.strategies.traffic_light:TrafficLightStrategy"
+# symbols = ["NSE:RELIANCE"]
+# replay_only = true            # only for replays: "run" ignores it, even on paper
+# [strategies.params]
+# profiles = ["intraday"]
+# timeframe = "5m"               # "1m", "5m" or "15m"
+# quantity = 1                   # shares, or lots when buying options
+# risk_reward_ratio = 2.0
+# max_trades_per_day = 1         # per stock
+# max_consecutive_losses = 3     # per stock, then done for the day
+# maximum_stop_loss = { percent = 0.5 }   # or points / money / atr; leave out for no limit
+
+# The same on Nifty, buying a call or a put. Paper trading only: past option prices
+# don't exist at Kite, so a replay can't test it.
+# [[instruments]]
+# symbol = "NSE:NIFTY 50"
+# options_name = "NIFTY"
+#
+# [[strategies]]
+# name = "traffic_light_options"
+# class = "algotrade.strategies.traffic_light:TrafficLightStrategy"
+# symbols = ["NSE:NIFTY 50"]
+# [strategies.params]
+# profiles = ["intraday"]
+# timeframe = "5m"
+# execution_mode = "option_buying"
+# option_strike_selection = 0    # 0 at the money, 1 one strike in, -1 one strike out
+# quantity = 1                   # lots
+
+# ---------------------------------------------------------------------------
+# Trend Pullback (docs/trend-pullback.md): remove the "# " to use it. The values shown
+# are the defaults. Refused in live mode: replays and paper trading only.
+# ---------------------------------------------------------------------------
+# [[strategies]]
+# name = "trend_pullback"
+# class = "algotrade.strategies.trend_pullback:TrendPullbackStrategy"
+# symbols = ["NSE:RELIANCE"]
+# replay_only = true             # remove for paper trading
+# [strategies.params]
+# profiles = ["intraday"]        # candles come from [trading_profiles]
+# quantity = 1
+# indicators = { sma = 20, rsi = 14, adx = 14, atr = 14 }
+# structure = { pivot_left_bars = 2, pivot_right_bars = 2 }
+# pullback = { min_retracement = 0.20, max_retracement = 0.50 }
+# confirmation = { adx_mode = "ALL_THREE_ALIGNED" }   # NONE, HIGHER_ONLY, TWO_OF_THREE, ALL_THREE
+# entry = { type = "STRUCTURAL_RETEST", expiry_candles = 5, fill_through_ticks = 1 }   # or BREAKOUT
+# risk = { stop_buffer_atr = 0.1, stop_distance_filter = true, max_stop_atr = 2.0 }
+# exit = { type = "FIXED_RR", target_rr = 3.0 }       # or STRUCTURAL_TRAIL, OPPOSITE_STRUCTURE
+# [strategies.params.market_regime]
+# enabled = true
+# min_adx = 20.0
+# adx_slope_lookback = 3
+# min_di_separation = 5.0
+# max_di_crossovers = 2
+# di_crossover_lookback = 10
+# [strategies.params.trend]
+# sma_slope_lookback = 3
+# slope_filter = true
+# min_normalized_slope = 0.10
+# dmi_direction_filter = false
+# [strategies.params.momentum]
+# enabled = true
+# rsi_midpoint = 50.0
+# slope_lookback = 3
 
 [trading_profiles.scalping]
 trend = "15m"

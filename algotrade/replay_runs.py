@@ -179,7 +179,8 @@ class ReplayJobs:
 
     # ---- validation ----------------------------------------------------
     def _parse(self, body: dict) -> tuple[list[str], dict]:
-        known = {"strategy", "timeframe", "source", "from", "to", "csv_dir", "synthetic", "profile", "variants", "oos"}
+        known = {"strategy", "timeframe", "source", "from", "to", "csv_dir", "synthetic", "profile", "variants", "oos",
+                 "compare_sessions"}
         unknown = sorted(set(body) - known)
         if unknown:
             raise ValueError(f"unknown fields {unknown}; use {sorted(known)}")
@@ -222,6 +223,11 @@ class ReplayJobs:
             if not isinstance(variants, list) or not variants or not all(v in self.variants for v in variants):
                 raise ValueError(f"variants must be a non-empty list from {self.variants}")
             args.append(f"--variants={','.join(variants)}")
+        compare = body.get("compare_sessions", False)
+        if not isinstance(compare, bool):
+            raise ValueError("compare_sessions must be true or false")
+        if compare:
+            args.append("--compare-sessions")
         synthetic = body.get("synthetic", False)
         if not isinstance(synthetic, bool):
             raise ValueError("synthetic must be true or false")

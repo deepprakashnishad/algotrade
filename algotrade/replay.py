@@ -44,6 +44,7 @@ from typing import Callable
 from .clock import IST, to_ist
 from .config import ChargesConfig
 from .indicators import IndicatorSeries, Snapshot
+from .market_sessions import NO_GATE, EntryGate, MarketSessions
 from .marketdata.candles import SESSION_CLOSE, SESSION_OPEN, bucket_end, bucket_start, candle_end
 from .marketdata.kite_feed import HISTORY_TIMEFRAMES, HistoricalLoader, history_days
 from .models import Candle, Instrument, InstrumentType, Tick
@@ -193,6 +194,8 @@ class ReplayResult:
     rejections: dict[str, int] = field(default_factory=dict)  # why some did not become trades
     candles_checked: int | None = None  # MTF_ADX_PULLBACK only: red candles in the entry window
     rule_passes: dict[str, int] = field(default_factory=dict)  # ... and how many of them passed each rule
+    # market session of the signal -> {"signals", "rejected", "session_blocked"}; V0 only
+    by_session: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 NOT_TRADED = {  # V0's setup outcomes in plain words; a code that isn't here is shown as it is
@@ -206,6 +209,7 @@ NOT_TRADED = {  # V0's setup outcomes in plain words; a code that isn't here is 
     "ENTRY_TOO_EXTENDED": "price had already moved too far past the entry",
     "TREND_CONDITIONS_INVALID": "the trend rules no longer held at the entry",
     "INVALID_RISK": "the entry was not above the stop",
+    "SESSION_NOT_ALLOWED": "the market session was not allowed",
 }
 
 
@@ -238,12 +242,25 @@ def _not_traded(db: StrategyDB, passed: int) -> dict[str, int]:
     return dict(out.most_common())
 
 
+def _signals_by_session(db: StrategyDB, passed: Counter, sessions: MarketSessions,
+                        execution: timedelta) -> dict[str, dict[str, int]]:
+    """A signal here is a setup candle that passed all trend rules; it counts in the session it
+    closed in. Those that did not become a trade are rejected."""
+    out = {name: {"signals": n, "rejected": n, "session_blocked": 0} for name, n in passed.items()}
+    for r in db.query("SELECT outcome, reasons, setup_start FROM setups WHERE run_mode='replay' AND variant='V0'"):
+        row = out.setdefault(sessions.name_at(datetime.fromisoformat(r["setup_start"]) + execution),
+                             {"signals": 0, "rejected": 0, "session_blocked": 0})
+        row["rejected"] -= r["outcome"] == "ENTERED"
+        row["session_blocked"] += "SESSION_NOT_ALLOWED" in r["reasons"]
+    return out
+
+
 def split_samples(rows: list[dict], days: list[date], oos_fraction: float) -> date | None:
-    """Marks every trade as in or out of sample. Returns the first out-of-sample day."""
+    """Marks every trade as in or out of sample. Returns the first out-of-sample day. Only the
+    row may change: the journal may still be writing its ``details``."""
     split = days[int(len(days) * (1 - oos_fraction))] if days and 0 < oos_fraction < 1 else None
     for row in rows:
         row["sample"] = "OUT_OF_SAMPLE" if split and row["trading_date"] >= split.isoformat() else "IN_SAMPLE"
-        row["details"]["sample"] = row["sample"]
     return split
 
 
@@ -251,13 +268,14 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
                charges: ChargesConfig | None = None, db: StrategyDB | None = None, oos_fraction: float = 0.3,
                square_off: time = time(15, 10), profile: TradingProfile | str = "scalping",
                native: dict[str, dict[int, list[Candle]]] | None = None, trade_from: date | None = None,
-               on_progress: Callable[[int, int], None] | None = None) -> ReplayResult:
+               on_progress: Callable[[int, int], None] | None = None, gate: EntryGate = NO_GATE) -> ReplayResult:
     """``data``: symbol -> bars that drive the replay, all of one timeframe no longer
     than the execution timeframe (all instruments NSE equity).
     ``native``: symbol -> timeframe -> completed higher-timeframe candles. Missing
     ones are built from the bars.
     ``trade_from``: earlier bars only warm up the indicators.
-    ``on_progress(done, total)`` is called after each replayed day."""
+    ``on_progress(done, total)`` is called after each replayed day.
+    ``gate``: the market sessions entries are allowed in."""
     charges = charges or ChargesConfig()
     variants = [VariantConfig(**{**REAL_VARIANT.__dict__, "description": "Baseline (replay)"})] + [
         v for v in (variants if variants is not None else parse_variants(None)) if v.id != "V0"]
@@ -276,6 +294,7 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
     if len(bar_tfs) > 1:
         raise ValueError(f"replay bars must share one timeframe, got {sorted(bar_tfs)}")
     bar_tf = bar_tfs.pop()
+    gate.check_bars(bar_tf)
     built = {tf for aggs in view.aggs.values() for tf in aggs}
     bad = sorted(tf for tf in built if tf < DAY_MIN and tf % bar_tf)
     if bad:
@@ -283,7 +302,7 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
     rules = BuyRules(p)
     runners = []
     for v in variants:
-        book = VirtualBook(charges, p.virtual_slippage_ticks, on_closed=lambda t, i: None)
+        book = VirtualBook(charges, p.virtual_slippage_ticks, on_closed=lambda t, i: None, gate=gate)
         role_timeframes = {role: str(tf) for role, tf in profile.roles.items()}
         runners.append(VariantRunner(v, p, book, db, "replay", real=False,
                                      profile=profile.name, timeframes=role_timeframes,
@@ -302,9 +321,12 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
     same_day = not profile.overnight
     funnel: Counter = Counter()
     passes: Counter = Counter()
+    passed_in: Counter = Counter()  # market session -> signals
 
     def count(tok: int, ev: Evaluation) -> None:
+        before = funnel["passed"]
         _count_candle(tok, ev, view, runners[0], funnel, passes)
+        passed_in[gate.sessions.name_at(view.now())] += funnel["passed"] - before
 
     for t in sorted(by_minute):
         bars = sorted(by_minute[t], key=lambda b: b.token)
@@ -351,14 +373,18 @@ def run_replay(data: dict[str, list[Candle]], p: StrategyParams, variants: list[
             _close_all(runners, prev_close, view.now(), "SQUARE_OFF")
     _close_all(runners, prev_close, view.now(), "END_OF_DATA")
     trades = [row for r in runners for row in r.closed]
+    for row in trades:
+        gate.sessions.label(row)
     split = split_samples(trades, days, oos_fraction)
-    rejections = {}
+    rejections, by_session = {}, {}
     if db is not None:
         db.flush()
         rejections = _not_traded(db, funnel["passed"])
+        by_session = _signals_by_session(db, passed_in, gate.sessions, profile.execution.timedelta)
     if on_progress and days:
         on_progress(len(days), len(days))
-    return ReplayResult(trades, split, days, funnel["passed"], rejections, funnel["checked"], dict(passes))
+    return ReplayResult(trades, split, days, funnel["passed"], rejections, funnel["checked"], dict(passes),
+                        by_session)
 
 
 def _close_all(runners: list[VariantRunner], prev_close: dict[int, float], now: datetime, reason: str) -> None:
@@ -384,6 +410,21 @@ def _close_execution(tokens: set[int], view: ReplayView, rules: BuyRules, runner
             r.on_2m_close(tok, ev, view)
 
 
+def data_quality(data: dict[str, list[Candle]], first: date | None = None) -> dict[str, dict]:
+    """How complete the bars that drove a replay are, per stock. A day with no bars for
+    any stock is a holiday; a short day, such as an early close, shows up as missing bars."""
+    days = sorted({b.start.date() for bars in data.values() for b in bars if first is None or b.start.date() >= first})
+    out = {}
+    for sym, bars in data.items():
+        per_day = Counter(b.start.date() for b in bars if first is None or b.start.date() >= first)
+        full = -(-375 // bars[0].timeframe) if bars else 0
+        short = {d.isoformat(): full - per_day[d] for d in days if per_day[d] < full}
+        out[sym] = {"bar_minutes": bars[0].timeframe if bars else None, "days": len(days),
+                    "first_day": days[0].isoformat() if days else None, "last_day": days[-1].isoformat() if days else None,
+                    "bars": sum(per_day.values()), "expected_bars": full * len(days), "days_with_missing_bars": short}
+    return out
+
+
 def check_replayable(profile: TradingProfile) -> None:
     """Every role needs Kite history."""
     for role, tf in profile.roles.items():
@@ -407,11 +448,12 @@ def fetch_kite_history(kite, instruments: dict[str, Instrument], first: date, la
 
 def fetch_history(kite, instruments: dict[str, Instrument], first: date, last: date, need: dict[int, int],
                   now: datetime, on_progress: Callable[[int, int], None] | None = None, min_interval_s: float = 0.35,
-                  ) -> tuple[dict[str, list[Candle]], dict[str, dict[int, list[Candle]]]]:
+                  longest_bar: int | None = None) -> tuple[dict[str, list[Candle]], dict[str, dict[int, list[Candle]]]]:
     """History for replaying ``first`` to ``last`` (both included): the bars that
     drive the replay, and each higher timeframe at its own Kite interval (with daily
     or longer execution, the execution timeframe too). ``need``: timeframe in minutes
-    -> completed candles that must exist on ``first``. The shortest is the execution one."""
+    -> completed candles that must exist on ``first``. The shortest is the execution one.
+    ``longest_bar``: drive the replay with bars of at most this many minutes."""
     execution = min(need)
     exec_candles = need[execution]
     higher = {tf: n for tf, n in need.items() if tf != execution}
@@ -419,6 +461,8 @@ def fetch_history(kite, instruments: dict[str, Instrument], first: date, last: d
     if execution >= DAY_MIN:
         higher[execution] = exec_candles
         bar_tf, bar_warmup = DAILY_EXECUTION_BARS, (execution, 1)  # only to have the forming candle complete
+    if longest_bar:
+        bar_tf = min(bar_tf, longest_bar)
     start = datetime.combine(first, time(0), IST)
     end = min(now, datetime.combine(last + timedelta(days=1), time(0), IST))
     loader = HistoricalLoader(kite, min_interval_s)

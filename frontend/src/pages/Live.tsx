@@ -1,11 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type FormEvent } from "react";
 import { post, useConfig, useLive, useSession } from "../api";
+import { PositionTable, runName } from "../components/Positions";
+import { outcomeText, SetupsPanel } from "../components/Setups";
 import { Badge, Check, Empty, Loaded, Notice, Panel, Stat, useConfirm, type Tone } from "../components/ui";
-import { num, r, words } from "../format";
+import { clock, dateTime, day, num, r, words } from "../format";
 import { condition, FILTER, filterPassed, PHASE, plain, plural, STATUS, tfText } from "../labels";
 import { navigate } from "../router";
-import type { LiveState, Stock, StrategyState } from "../types";
+import type { LiveState, Stock, StrategyState, Watched } from "../types";
 import { StartHelp } from "./Overview";
 
 const PHASE_TONE: Record<string, Tone> = { SETUP: "info", ENTRY_PENDING: "warning", IN_TRADE: "good" };
@@ -22,23 +24,77 @@ export function Live({ params }: { params: Record<string, string> }) {
 function Strategies({ state, chosen }: { state: LiveState; chosen?: string }) {
   const all = Object.entries(state.strategies ?? {});
   const [name, strategy] = all.find(([n]) => n === chosen) ?? all[0] ?? [];
+  const oneStrategy = new Set(all.map(([n]) => n.split(":")[0])).size === 1;
   if (!name || !strategy) return <Empty>The app is still starting.</Empty>;
   return (
     <>
       {all.length > 1 && (
-        <div className="tabs" role="group" aria-label="Profile">
+        <div className="tabs" role="group" aria-label="Strategy and profile">
           {all.map(([n, s]) => (
             <button key={n} aria-pressed={n === name} onClick={() => navigate("live", { strategy: n }, true)}>
-              {s.profile && all.filter(([, x]) => x.profile === s.profile).length === 1 ? words(s.profile) : n}</button>
+              {s.profile && oneStrategy && all.filter(([, x]) => x.profile === s.profile).length === 1 ? words(s.profile) : runName(n)}</button>
           ))}
         </div>
       )}
       {strategy.error ? <Notice tone="critical">This strategy failed to report: {strategy.error}</Notice>
-        : strategy.monitored > 0 && strategy.stocks.length === 0 ? (
-          <Panel title={`${words(strategy.profile)}: ${plural(strategy.monitored, "stock")}`} note={tfText(strategy.timeframes)}>
-            <Empty>{name} is running. It doesn't report details per stock; its open positions are on the Overview and its closed trades on the Trades page.</Empty>
-          </Panel>
-        ) : <Stocks key={name} state={state} strategy={strategy} shared={all.length > 1} />}
+        : strategy.watched ? <WatchedStocks key={name} name={name} state={state} strategy={strategy} />
+        : <Stocks key={name} state={state} strategy={strategy} shared={all.length > 1} />}
+    </>
+  );
+}
+
+const SETUP_STATE: Record<string, string> = {
+  SEARCHING: "Looking for a pair", SETUP_IDENTIFIED: "Setup found", WAITING_FOR_BREAKOUT: "Waiting for the break", POSITION_OPEN: "In a trade",
+  POSITION_CLOSED: "Trade closed", DAILY_LOCKED: "Done for today",
+};
+const SETUP_TONE: Record<string, Tone> = { WAITING_FOR_BREAKOUT: "info", POSITION_OPEN: "good", DAILY_LOCKED: "warning" };
+
+function SetupNow({ setup: s }: { setup: NonNullable<Watched["setup"]> }) {
+  const c = s.current;
+  const text = s.locked ? words(s.locked)
+    : c ? `${c.symbol} ${c.timeframe}: ${num(c.range_low)} to ${num(c.range_high)}${s.state === "WAITING_FOR_BREAKOUT" ? `, buy from ${num(c.buy_above)}${c.sell_below === null ? "" : `, sell from ${num(c.sell_below)}`}` : ""}`
+    : s.contract ? `Signal given, watching ${s.contract}` : `${s.timeframe} candles`;
+  return <>{text}{s.last && <small className="muted"> Last: {outcomeText(s.last.outcome).toLowerCase()}{s.last.reason && s.last.outcome !== "SESSION_EXIT" ? ` (${/^[A-Z0-9_]+$/.test(s.last.reason) ? words(s.last.reason).toLowerCase() : s.last.reason})` : ""} {clock(s.last.at)}</small>}</>;
+}
+
+/** A strategy without its own per-stock report: prices, candles and its positions. */
+function WatchedStocks({ name, state, strategy }: { name: string; state: LiveState; strategy: StrategyState }) {
+  const [find, setFind] = useState("");
+  const roles = (["TREND", "PULLBACK", "EXECUTION"] as const).filter((x) => strategy.timeframes[x]);
+  const stocks = strategy.watched!.filter((s) => s.symbol.includes(find.trim().toUpperCase()));
+  const positions = (state.positions ?? []).filter((p) => p.strategy === name);
+  const setups = strategy.watched!.some((s) => s.setup);
+  return (
+    <>
+      {positions.length > 0 && <Panel title="Open positions" note="P&L counts from the entry, after estimated charges"><PositionTable positions={positions} /></Panel>}
+      <Panel title={`${runName(name)}: ${plural(strategy.monitored, "stock")}`} note={tfText(strategy.timeframes)}
+        actions={<input type="search" aria-label="Find a stock" placeholder="Find a stock" value={find} onChange={(e) => setFind(e.target.value)} />}>
+        {stocks.length === 0 ? <Empty>{find ? "No stock matches." : "No stocks on the watchlist."}</Empty> : (
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Stocks">
+            <table>
+              <thead><tr><th>Stock</th><th className="n">Last price</th><th>State</th>
+                {setups && <><th>Setup</th><th className="n">Trades today</th></>}
+                {roles.map((x) => <th key={x} className="n">Last {strategy.timeframes[x]} candle</th>)}</tr></thead>
+              <tbody>{stocks.map((k) => {
+                const waiting = roles.map((x) => k.candles[x]).find((c) => c && c.count < c.need);
+                return (
+                  <tr key={k.token}><td>{k.symbol}</td><td className="n">{num(k.ltp)}</td>
+                    <td>{k.in_position ? <Badge tone="good">In a trade</Badge>
+                      : waiting ? <Badge>Warming up: {waiting.count} of {plural(waiting.need, "candle")}</Badge> : k.setup ? <Badge tone={SETUP_TONE[k.setup.state]}>{SETUP_STATE[k.setup.state] ?? words(k.setup.state)}</Badge> : <Badge>Watching</Badge>}</td>
+                    {setups && <><td>{k.setup && <SetupNow setup={k.setup} />}</td>
+                      <td className="n">{k.setup && `${k.setup.trades_today}${k.setup.max_trades ? ` of ${k.setup.max_trades}` : ""}`}</td></>}
+                    {roles.map((x) => {
+                      const c = k.candles[x];
+                      return <td key={x} className="n">{num(c?.close)}{c?.start && <small className="muted"> {/[dwM]$/.test(strategy.timeframes[x]!) ? day(c.start) : dateTime(c.start).slice(5)}</small>}</td>;
+                    })}</tr>
+                );
+              })}</tbody>
+            </table>
+          </div>
+        )}
+        <p className="note">The time is the candle's start. Trading on or off per stock is only available for MTF ADX; for this strategy, change <code>symbols</code> in <code>config.toml</code>.</p>
+      </Panel>
+      {setups && <SetupsPanel strategy={name} />}
     </>
   );
 }
@@ -123,7 +179,7 @@ function StockDetail({ stock: k, strategy, state }: { stock: Stock; strategy: St
             {k.setup && <><div><dt>Setup candle</dt><dd>{k.setup.candle}</dd></div>
               <div><dt>Trigger</dt><dd>{num(k.setup.trigger)}</dd></div><div><dt>Setup stop</dt><dd>{num(k.setup.stop)}</dd></div></>}
             {k.position && <><div><dt>Position</dt><dd>{k.position.qty} at {num(k.position.entry_price)}</dd></div>
-              <div><dt>Stop</dt><dd>{num(k.position.stop)}</dd></div></>}
+              <div><dt>Stop</dt><dd>{num(k.position.stop)}</dd></div><div><dt>Target</dt><dd>{num(k.position.target)}</dd></div></>}
             <div><dt>{tf.EXECUTION} SMA 20</dt><dd>{num(k.trend_2m?.sma20)}</dd></div>
             <div><dt>{tf.EXECUTION} SMA 200</dt><dd>{num(k.trend_2m?.sma200)}</dd></div>
             <div><dt>{tf.EXECUTION} +DI / −DI</dt><dd>{num(k.momentum_2m?.pdi, 1)} / {num(k.momentum_2m?.mdi, 1)}</dd></div>

@@ -125,7 +125,7 @@ def instances(entry: dict, klass: type[Strategy], profiles: dict[str, TradingPro
             rest = {k: v for k, v in profile_params(params, p, klass.shared_params).items() if k not in SELECTORS}
             for tf in chosen[p]:
                 out.append(Instance(f"{name}:{p}" + (f":{tf}" if tf else ""), profiles[p],
-                                    profiles[p].timeframes_for(klass.roles, tf),
+                                    klass.choose_timeframes(profiles[p], rest, tf),
                                     {**rest, "profile": profiles[p], "timeframe": tf}))
         return out
     except ValueError as exc:

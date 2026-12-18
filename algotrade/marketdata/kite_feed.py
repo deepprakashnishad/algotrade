@@ -8,6 +8,7 @@ event loop.
 from __future__ import annotations
 
 import logging
+import threading
 import time as _time
 from datetime import datetime, timedelta
 from typing import Callable
@@ -154,7 +155,12 @@ class KiteFeed:
 
 
 class HistoricalLoader:
-    """Fetches completed candles for warm-up, respecting Kite's 3 req/s limit."""
+    """Fetches completed candles for warm-up, respecting Kite's 3 req/s limit. The limit is per
+    account, so all loaders of the process share it: an opportunity scan can't make the gap
+    recovery of live trading fail. One with a longer interval leaves room for the others."""
+
+    _lock = threading.Lock()
+    _last_of_all = 0.0
 
     def __init__(self, kite, min_interval_s: float = 0.35):
         self.kite = kite
@@ -162,10 +168,13 @@ class HistoricalLoader:
         self._last = 0.0
 
     def _throttle(self) -> None:
-        wait = self._last + self.min_interval_s - _time.monotonic()
-        if wait > 0:
-            _time.sleep(wait)
-        self._last = _time.monotonic()
+        shared = HistoricalLoader
+        with shared._lock:
+            now = _time.monotonic()
+            at = max(now, self._last + self.min_interval_s, shared._last_of_all + min(self.min_interval_s, 0.35))
+            self._last = shared._last_of_all = at
+        if at > now:
+            _time.sleep(at - now)
 
     def load(self, inst: Instrument, timeframe: int, now: datetime, days: int,
              keep_forming: bool = False) -> list[Candle]:

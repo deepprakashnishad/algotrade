@@ -68,10 +68,13 @@ export const replayProblem = (p: Profile) => p.replay_problem?.replace(/^profile
 export const plain = (symbol: string) => symbol.replace(/^[A-Z]+:/, "");
 export const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`;
 export const tfText = (tf?: Timeframes) =>
-  [[tf?.TREND, "trend"], [tf?.PULLBACK, "pullback"], [tf?.EXECUTION, "execution"]].filter(([v]) => v).map((x) => x.join(" ")).join(", ");
+  tf?.PULLBACK && tf.PULLBACK === tf.EXECUTION && !tf.TREND ? `${tf.EXECUTION} candles${tf.FALLBACK ? `, later ${tf.FALLBACK}` : ""}` : [[tf?.TREND, "trend"], [tf?.PULLBACK, "pullback"], [tf?.EXECUTION, "execution"]].filter(([v]) => v).map((x) => x.join(" ")).join(", ");
 
-/** The name in the config for what the journal stores. */
-export const strategyName = (id?: string | null, config?: Config) => words(config?.strategies.find((s) => s.id === id)?.name ?? id ?? "");
+/** The name in the config for what the journal stores. Entries of one class can share an id: then no single name is right. */
+export const strategyName = (id?: string | null, config?: Config) => {
+  const named = config?.strategies.filter((s) => s.id === id) ?? [];
+  return words(named.length === 1 ? named[0].name : id ?? "");
+};
 export const isHypothetical = (t: Pick<Trade, "mode">) => t.mode !== "REAL";
 
 /** How long a setup can trigger an entry, for example "1 candle, ends at its low". */

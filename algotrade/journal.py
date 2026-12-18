@@ -8,6 +8,7 @@ path. Stock-progress writes are synchronous: trade counts must not be lost.
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import sqlite3
 import threading
@@ -15,6 +16,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from .market_sessions import MarketSessions
 from .models import Direction
 from .strategy.base import Signal
 from .strategy.stops import PriceRef
@@ -36,9 +38,14 @@ CREATE TABLE IF NOT EXISTS trades (
     initial_risk REAL, gross_pnl REAL, charges REAL, net_pnl REAL, gross_r REAL, net_r REAL,
     mfe_r REAL, mae_r REAL, exit_reason TEXT, duration_s REAL, reached_1r INTEGER, reached_2r INTEGER,
     reached_3r INTEGER, reached_4r INTEGER, reached_5r INTEGER, entry_slippage REAL, exit_slippage REAL,
-    ambiguous INTEGER DEFAULT 0, details TEXT, direction TEXT
+    ambiguous INTEGER DEFAULT 0, details TEXT, direction TEXT,
+    signal_session TEXT, entry_session TEXT, exit_session TEXT
 );
 CREATE INDEX IF NOT EXISTS trades_variant ON trades(mode, variant);
+CREATE TABLE IF NOT EXISTS rejected_signals (  -- only those stopped by the market session filter
+    run_mode TEXT NOT NULL, strategy TEXT NOT NULL, profile TEXT, token INTEGER, symbol TEXT, ts TEXT, session TEXT,
+    signal_ts TEXT, signal_session TEXT, direction TEXT, price REAL, reason TEXT
+);
 CREATE TABLE IF NOT EXISTS open_trades (  -- setups and trades that outlive the day, restored at the next start
     run_mode TEXT NOT NULL, profile TEXT NOT NULL, variant TEXT NOT NULL, token INTEGER NOT NULL,
     state TEXT NOT NULL, PRIMARY KEY (run_mode, profile, variant, token)
@@ -108,6 +115,7 @@ def trade_row(rec, *, trade_id: str, strategy_id: str, version: str, profile: st
             "signal_candle": signal.candle_start.isoformat() if signal.candle_start else None,
             "stop": str(signal.stop), "stop_watches": "traded price" if signal.stop.ref is PriceRef.TRADED else "signal price",
             "target": str(signal.target) if signal.target else None,
+            "target_rr": signal.target.rr if signal.target else None,
             "stop_history": rec.meta.get("stop_history", []), "latency": rec.meta.get("latency", {}),
             "broker_exit_reason": rec.exit_reason, "hypothetical": mode != "REAL", "profile": profile,
             "timeframes": timeframes},
@@ -138,7 +146,9 @@ class StockProgress:
 
 
 class StrategyDB:
-    def __init__(self, path: str | Path, run_mode: str):
+    def __init__(self, path: str | Path, run_mode: str, sessions: MarketSessions | None = None):
+        """``sessions`` label every trade; default: the standard ones."""
+        self.sessions = sessions or MarketSessions()
         self.path = str(path)
         self.run_mode = run_mode
         if self.path != ":memory:":
@@ -147,7 +157,8 @@ class StrategyDB:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
         existing = {r[1] for r in self._db.execute("PRAGMA table_info(trades)")}
-        for column in ("profile", "timeframes", "direction"):  # older files
+        for column in ("profile", "timeframes", "direction", "signal_session", "entry_session",
+                       "exit_session"):  # older files: their trades keep an empty value
             if column not in existing:
                 self._db.execute(f"ALTER TABLE trades ADD COLUMN {column} TEXT")
         columns = {r[1] for r in self._db.execute("PRAGMA table_info(setups)")}
@@ -158,7 +169,9 @@ class StrategyDB:
         self._db.executescript(SETUPS)
         self._lock = threading.Lock()
         self._q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._run, name="strategy-db", daemon=True).start()
+        self._cols: list[str] | None = None
+        self._writer = threading.Thread(target=self._run, name="strategy-db", daemon=True)
+        self._writer.start()
 
     # ---- stocks (synchronous) -------------------------------------------
     def load_stocks(self) -> dict[int, StockProgress]:
@@ -180,7 +193,15 @@ class StrategyDB:
 
     # ---- journal (async) --------------------------------------------------
     def journal_trade(self, rec: dict) -> None:
+        self.sessions.label(rec)
         self._q.put(("trade", rec))
+
+    def record_rejected_signal(self, *, strategy: str, profile: str, token: int, symbol: str, ts: datetime,
+                               signal_ts: datetime | None, direction: str, price: float | None, reason: str) -> None:
+        signal_ts = signal_ts or ts
+        self._q.put(("rejected", (self.run_mode, strategy, profile, token, symbol, ts.isoformat(),
+                                  self.sessions.name_at(ts), signal_ts.isoformat(), self.sessions.name_at(signal_ts),
+                                  direction, price, reason)))
 
     def record_setup(self, variant: str, token: int, symbol: str, setup_start: datetime, outcome: str,
                      reasons: list[str] | dict, details: dict, profile: str = "") -> None:
@@ -208,11 +229,15 @@ class StrategyDB:
         with self._lock:
             self._db.execute("DELETE FROM trades WHERE run_mode=?", ("replay",))
             self._db.execute("DELETE FROM setups WHERE run_mode=?", ("replay",))
+            self._db.execute("DELETE FROM rejected_signals WHERE run_mode=?", ("replay",))
 
     def flush(self) -> None:
+        """Returns when everything journalled so far is in the file, however long that takes: a
+        replay can have tens of thousands of rows waiting, and closing early would lose them."""
         ev = threading.Event()
         self._q.put(("flush", ev))
-        ev.wait(10)
+        while not ev.wait(1) and self._writer.is_alive():
+            pass
 
     def close(self) -> None:
         self.flush()
@@ -220,31 +245,48 @@ class StrategyDB:
             self._db.close()
 
     def _run(self) -> None:
-        cols = None
+        log = logging.getLogger("algotrade.strategy.db")
         while True:
-            kind, payload = self._q.get()
-            try:
-                with self._lock:
-                    if kind == "trade":
-                        if cols is None:
-                            cols = [r[1] for r in self._db.execute("PRAGMA table_info(trades)")]
-                        row = {c: payload.get(c) for c in cols}
-                        row["details"] = json.dumps(payload.get("details", {}), default=str)
-                        self._db.execute(
-                            f"INSERT OR REPLACE INTO trades({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                            [row[c] for c in cols])
-                    elif kind == "setup":
-                        self._db.execute("INSERT OR REPLACE INTO setups VALUES(?,?,?,?,?,?,?,?,?,?,?)", payload)
-                    elif kind == "open" and payload[-1] is None:
-                        self._db.execute("DELETE FROM open_trades WHERE run_mode=? AND profile=? AND variant=? "
-                                         "AND token=?", payload[:-1])
-                    elif kind == "open":
-                        self._db.execute("INSERT OR REPLACE INTO open_trades VALUES(?,?,?,?,?)", payload)
-                    elif kind == "flush":
-                        payload.set()
-            except Exception:  # pragma: no cover
-                import logging
-                logging.getLogger("algotrade.strategy.db").exception("journal write failed")
+            # Everything waiting goes into one transaction. In trading that is one row, saved at
+            # once; in a replay it is many, and a disk sync for each would take longer than the replay.
+            batch = [self._q.get()]
+            while len(batch) < 500 and not self._q.empty():
+                batch.append(self._q.get())
+            with self._lock:
+                try:
+                    self._db.execute("BEGIN")
+                    for kind, payload in batch:
+                        try:
+                            self._write(kind, payload)
+                        except Exception:  # the other rows are still saved
+                            log.exception("journal write failed")
+                    self._db.execute("COMMIT")
+                except Exception:  # pragma: no cover
+                    log.exception("journal write failed")
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+            for kind, payload in batch:
+                if kind == "flush":
+                    payload.set()
+
+    def _write(self, kind: str, payload) -> None:
+        if kind == "trade":
+            if self._cols is None:
+                self._cols = [r[1] for r in self._db.execute("PRAGMA table_info(trades)")]
+            cols = self._cols
+            row = {c: payload.get(c) for c in cols}
+            row["details"] = json.dumps(payload.get("details", {}), default=str)
+            self._db.execute(f"INSERT OR REPLACE INTO trades({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                             [row[c] for c in cols])
+        elif kind == "rejected":
+            self._db.execute(f"INSERT INTO rejected_signals VALUES({','.join('?' * len(payload))})", payload)
+        elif kind == "setup":
+            self._db.execute("INSERT OR REPLACE INTO setups VALUES(?,?,?,?,?,?,?,?,?,?,?)", payload)
+        elif kind == "open" and payload[-1] is None:
+            self._db.execute("DELETE FROM open_trades WHERE run_mode=? AND profile=? AND variant=? AND token=?",
+                             payload[:-1])
+        elif kind == "open":
+            self._db.execute("INSERT OR REPLACE INTO open_trades VALUES(?,?,?,?,?)", payload)
 
     # ---- reads (reports, dashboard) ----------------------------------------
     def query(self, sql: str, args: tuple = ()) -> list[dict]:

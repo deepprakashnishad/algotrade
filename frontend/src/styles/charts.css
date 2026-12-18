@@ -25,6 +25,17 @@ svg .crosshair { stroke: var(--axis); stroke-width: 1; }
 .bars li:hover .tooltip, .bars li:focus-visible .tooltip, .columns li:hover .tooltip, .columns li:focus-visible .tooltip { display: flex; }
 .bars .tooltip { left: 46px; top: 100%; max-width: 260px; white-space: normal; }
 
+/* Bars with a stock's name, and a mark to compare the bar with. */
+.bars.named li { grid-template-columns: 104px minmax(0, 1fr) 56px; }
+.bars.named .tooltip { left: 114px; }
+.bars.wide li { grid-template-columns: minmax(104px, 220px) minmax(0, 1fr) 56px; }
+.bar-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-mark, .key-mark { width: 2px; background: var(--ink); box-shadow: 0 0 0 1px var(--surface); }
+.bar-mark { position: absolute; top: -3px; bottom: -3px; margin-left: -1px; }
+.key { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; }
+.key-bar { width: 14px; height: 10px; border-radius: 2px; background: var(--series); }
+.key-mark { height: 14px; margin-left: 12px; }
+
 .columns { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; }
 .columns li { position: relative; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; height: 176px; border-radius: 4px; }
 .columns li:hover { background: var(--raised); }
@@ -37,5 +48,20 @@ svg .crosshair { stroke: var(--axis); stroke-width: 1; }
 .columns li:nth-child(-n + 2) .tooltip { left: 0; transform: none; }
 .columns li:nth-child(n + 11) .tooltip { left: auto; right: 0; transform: none; }
 @media (forced-colors: active) {
-  .bar, .columns i { background: CanvasText; }
+  .bar, .columns i, .key-bar { background: CanvasText; }
+  .bar-mark, .key-mark { background: Highlight; }
 }
+
+svg .pair { fill: var(--raised); }
+svg .candle line, svg .candle rect { stroke-width: 1; }
+svg .candle.up line, svg .candle.up rect { stroke: var(--gain); }
+svg .candle.up rect { fill: var(--surface); }
+svg .candle.down line, svg .candle.down rect { stroke: var(--loss); }
+svg .candle.down rect { fill: var(--loss); }
+svg .level line { stroke: var(--muted); stroke-width: 1; }
+svg .level text { fill: var(--ink); font-size: 12px; font-variant-numeric: tabular-nums; }
+svg .level.entry line, svg .level.target line { stroke: var(--series); }
+svg .level.target line, svg .level.exit line { stroke-dasharray: 4 3; }
+svg .level line.leader { stroke: var(--axis); stroke-dasharray: none; }
+svg .mark.entry { fill: var(--series); stroke: var(--surface); stroke-width: 1; }
+svg .mark.exit { fill: none; stroke: var(--ink); stroke-width: 2; }

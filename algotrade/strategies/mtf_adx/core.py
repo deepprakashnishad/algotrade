@@ -34,6 +34,7 @@ from ... import codec
 from ...config import ChargesConfig
 from ...execution.validation import round_to_tick
 from ...indicators import Snapshot
+from ...market_sessions import BLOCKED
 from ...marketdata.candles import SESSION_CLOSE
 from ...models import Candle, Instrument, Side, Tick
 from ...timeframes import Timeframe
@@ -398,7 +399,9 @@ class VariantRunner:
                            bid=t.bid if t else None, ask=t.ask if t else None)
         accepted, why = self.exec.submit(req)
         if not accepted:
-            self._end_setup(st, "REJECTED", f"RISK_OR_EXECUTION:{why}", details)
+            code = why.replace(BLOCKED, "SESSION_NOT_ALLOWED").replace(" ", "") if why.startswith(BLOCKED) \
+                else f"RISK_OR_EXECUTION:{why}"
+            self._end_setup(st, "REJECTED", code, details)
             return False
         trade = Trade(f"{self.v.id}-{self.mode_label[0]}-{token}-{s.candle.start:%Y%m%d%H%M}-{next(_ids)}", s, now,
                       theoretical, price, qty, s.filters, setup_metrics(fc),

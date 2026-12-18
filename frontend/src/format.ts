@@ -4,7 +4,7 @@ type Maybe = number | null | undefined;
 
 const grouped = (digits: number) =>
   new Intl.NumberFormat("en-IN", { minimumFractionDigits: digits, maximumFractionDigits: digits });
-const formats = [0, 1, 2].map(grouped);
+const formats = [0, 1, 2, 3, 4].map(grouped);
 
 export function num(x: Maybe, digits = 2): string {
   if (x === null || x === undefined || !Number.isFinite(x)) return NONE;
@@ -55,6 +55,9 @@ export const words = (code?: string | null) =>
 export const tone = (x: Maybe) => (!x || Number(x.toFixed(2)) === 0 ? "" : x > 0 ? "gain" : "loss");
 
 export const natural = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
+
+/** The calendar day before a YYYY-MM-DD date. */
+export const dayBefore = (date: string) => new Date(Date.parse(`${date}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
 
 /** Local calendar date, n days back. */
 export function daysAgo(n: number, now = new Date()): string {

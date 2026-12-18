@@ -5,7 +5,8 @@
 - Controls (enable/disable a stock, approve more testing, set quantity,
   add/remove watchlist symbols) are executed ON the event loop thread via
   ``app.post_command``, so they never race with trading logic.
-- Replays run in a separate process (``replay_runs.ReplayJobs``).
+- Replays run in a separate process (``replay_runs.ReplayJobs``). An opportunity scan runs in
+  a thread and only reads prices (``opportunity_scan.Scanner``).
 - Every POST must carry the per-process token (X-AlgoTrade-Token header), which
   blocks cross-site request forgery. Requests whose Host isn't this computer are
   refused, so a hostile site can't read the token by DNS rebinding.
@@ -35,6 +36,9 @@ from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 from . import replay_runs
 from .clock import SystemClock
 from .config import AppConfig
+from .opportunity_scan import PAUSE_IN_APP, KitePrices, ScanBusy, Scanner
+from .scanners.pipeline import PipelineJob
+from .scanners.store import ScannerStore, StoreError
 from .replay import check_replayable
 from . import reports
 from .strategies.mtf_adx.core import entry_rules
@@ -137,6 +141,13 @@ def _strategies(cfg: AppConfig) -> dict[str, tuple[dict, type[Strategy]]]:
     return out
 
 
+def _watchlist(cfg: AppConfig) -> list[str]:
+    """The symbols of every strategy that isn't only for replays."""
+    from .app import strategy_symbols
+    entries = [e for e in cfg.strategies or [{}] if not e.get("replay_only")]
+    return list(dict.fromkeys(s for e in entries for s in strategy_symbols(cfg, e)))
+
+
 def build_dashboard(app, cfg: AppConfig, config_path: str, trading: bool = True,
                     port: int | None = None) -> "Dashboard":
     sc = _strategy_config(cfg) or {}
@@ -149,10 +160,14 @@ def build_dashboard(app, cfg: AppConfig, config_path: str, trading: bool = True,
     variants = ["V0", *(v.id for v in parse_variants(sc.get("params", {}).get("shadow_variants")) if v.id != "V0")]
     jobs = replay_runs.ReplayJobs(replay_dir, config_path, {**DEFAULT_PROFILES, **cfg.trading_profiles}, variants,
                                   cfg.session, app.clock, strategies=_strategies(cfg))
+    watchlist = lambda: _watchlist(cfg)
+    prices = KitePrices(cfg, app.clock, pause_in_market_hours=PAUSE_IN_APP)
+    pipelines = PipelineJob(prices, app.clock, ScannerStore(Path(cfg.data_dir) / "scanners.json"), watchlist)
     return Dashboard(app, strategy.name if strategy else "", db_path, cfg.mode,
                      port=cfg.dashboard_port if port is None else port,
                      add_symbol=getattr(app, "add_symbol", None), remove_symbol=getattr(app, "remove_symbol", None),
-                     replay_dir=replay_dir, jobs=jobs, trading=trading)
+                     replay_dir=replay_dir, jobs=jobs, trading=trading,
+                     scanner=Scanner(prices, app.clock, watchlist), pipelines=pipelines)
 
 
 def serve_offline(cfg: AppConfig, config_path: str) -> None:
@@ -174,8 +189,10 @@ def serve_offline(cfg: AppConfig, config_path: str) -> None:
 class Dashboard:
     def __init__(self, app, strategy_name: str, db_path: str, run_mode: str, host: str = "127.0.0.1",
                  port: int = 8765, add_symbol=None, remove_symbol=None, replay_dir=None, jobs=None,
-                 trading: bool = True):
+                 trading: bool = True, scanner: Scanner | None = None, pipelines: PipelineJob | None = None):
         self.app = app
+        self.scanner = scanner
+        self.pipelines = pipelines
         self.trading = trading
         self.strategy_name = strategy_name
         self.db = StrategyDB(db_path, run_mode)
@@ -197,6 +214,9 @@ class Dashboard:
         self.server.server_close()
         if self.jobs:
             self.jobs.stop()
+        for job in (self.scanner, self.pipelines):
+            if job:
+                job.stop()
 
     # ------------------------------------------------------------------ data
     def _run_dir(self, run_id: str) -> Path:
@@ -267,15 +287,19 @@ class Dashboard:
         variants = [REAL_VARIANT, *(v for v in parse_variants(sc["params"].get("shadow_variants")) if v.id != "V0")]
         if not configured:  # these describe MTF_ADX_PULLBACK only
             params, filters, indicators, variants = {}, {}, {}, []
-        entries = cfg.strategies or [sc]
+        sessions = cfg.sessions()
+        entries = [e for e in cfg.strategies or [sc] if not e.get("replay_only")]
         return {
             "mode": cfg.mode, "session": asdict(cfg.session), "risk": asdict(cfg.risk),
             "execution": asdict(cfg.execution), "paper": asdict(cfg.paper), "charges": asdict(cfg.charges),
             "strategy": params, "filters": filters, "indicators": indicators,
-            "watchlist": list(dict.fromkeys(s for e in entries for s in strategy_symbols(cfg, e))),
+            "watchlist": _watchlist(cfg),
             "active_profiles": list(dict.fromkeys(p for e in entries for p in selected_profiles(e.get("params", {})))),
-            "strategies": [self._strategy(e, klass, {**DEFAULT_PROFILES, **cfg.trading_profiles})
+            "strategies": [{**self._strategy(e, klass, {**DEFAULT_PROFILES, **cfg.trading_profiles}),
+                            "symbols": strategy_symbols(cfg, e), "allowed_sessions": self._sessions(cfg, e)}
                            for e, klass in _strategies(cfg).values()],
+            "market_sessions": {"enabled": sessions.enabled, "sessions": [
+                {"name": s.name, "start": f"{s.start:%H:%M}", "end": f"{s.end:%H:%M}"} for s in sessions.sessions]},
             "profiles": [profile(p) for p in {**DEFAULT_PROFILES, **cfg.trading_profiles}.values()],
             "variants": [{**asdict(v), "shadow": v.id != "V0"} for v in variants]}
 
@@ -284,7 +308,7 @@ class Dashboard:
         """``choices``: for every profile, the candles the strategy would run on. One that
         uses a single candle can have several choices."""
         params = entry.get("params", {})
-        single = len(klass.roles) == 1
+        single = klass.single_timeframe
         choices = {}
         for name in profiles:
             tfs = params.get("timeframes", params.get("timeframe")) if single else None
@@ -294,11 +318,24 @@ class Dashboard:
                 found = instances({**entry, "params": {**own, "profile": name, **({"timeframes": tfs} if tfs else {})}},
                                   klass, profiles)
             except ValueError:  # for example a daily candle on an intraday profile
-                found = instances({**entry, "params": {**own, "profile": name}}, klass, profiles)
+                try:
+                    found = instances({**entry, "params": {**own, "profile": name}}, klass, profiles)
+                except ValueError:
+                    found = []  # the strategy can't run on this profile
             choices[name] = [{r: str(tf) for r, tf in i.timeframes.items()} for i in found]
         return {"name": entry["name"], "id": strategy_id(entry, klass), "version": klass.version,
                 "profiles": selected_profiles(params), "single_timeframe": single, "choices": choices,
-                "has_variants": klass.own_journal}
+                "has_variants": klass.own_journal, "replay_only": entry.get("replay_only", False)}
+
+    @staticmethod
+    def _sessions(cfg: AppConfig, entry: dict) -> dict[str, list[str] | None]:
+        """The market sessions the entry may open positions in, per profile. None: any time."""
+        sessions, profiles = cfg.sessions(), {**DEFAULT_PROFILES, **cfg.trading_profiles}
+        out = {}
+        for name in profiles:
+            gate = sessions.gate(sessions.allowed(entry, profiles[name]))
+            out[name] = [s for s in sessions.names if s in gate.allowed] if gate.active else None
+        return out
 
     @staticmethod
     def _profile(p: TradingProfile) -> dict:
@@ -343,10 +380,44 @@ class Dashboard:
     def trade(self, trade_id: str, q: dict) -> dict:
         with self.journal(q) as db:
             rows = db.query("SELECT * FROM trades WHERE trade_id=?", (trade_id,))
-        if not rows:
+            t = rows[0] if rows else None
+            if t:
+                t["details"] = json.loads(t["details"] or "{}")
+                sig = t["details"].get("signal") or {}
+                if sig.get("setup_by"):
+                    found = self._setups(db, "variant=? AND token=? AND setup_start=?",
+                                         (sig["setup_by"], t["token"], sig["setup_facts"]["confirmed"]), 1, 0)
+                    t["setup"] = found[0] if found else None
+        if t is None:
             raise not_found(f"no trade {trade_id!r}")
-        rows[0]["details"] = json.loads(rows[0]["details"] or "{}")
-        return rows[0]
+        return t
+
+    @staticmethod
+    def _setups(db, where: str, args: tuple, limit: int, offset: int) -> list[dict]:
+        rows = db.query("SELECT variant, token, symbol, setup_start, trading_date, profile, outcome, reasons, details "
+                        f"FROM setups WHERE {where} ORDER BY setup_start DESC, token LIMIT ? OFFSET ?",
+                        (*args, limit, offset))
+        return [{**r, "reasons": json.loads(r["reasons"] or "[]"), "details": json.loads(r["details"] or "{}")}
+                for r in rows]
+
+    def setups(self, q: dict) -> dict:
+        """Setups of strategies that draw them. ``strategy``: an instance (``name:profile:candle``)."""
+        limit, offset = _int(q, "limit", 50, 1, 200), _int(q, "offset", 0, 0)
+        where, args = ["json_extract(details, '$.candles') IS NOT NULL"], []
+        for key, column in (("strategy", "variant"), ("symbol", "symbol"), ("outcome", "outcome")):
+            if q.get(key):
+                where.append(f"{column}=?")
+                args.append(q[key])
+        if "run" not in q:
+            where.append("run_mode=?")
+            args.append(self.run_mode)
+        cond = " AND ".join(where)
+        with self.journal(q) as db:
+            counts = db.query(f"SELECT outcome, reasons, COUNT(*) AS n FROM setups WHERE {cond} GROUP BY 1, 2 "
+                              "ORDER BY n DESC", tuple(args))
+            items = self._setups(db, cond, tuple(args), limit, offset)
+        return {"items": items, "total": sum(c["n"] for c in counts), "limit": limit, "offset": offset,
+                "counts": [{**c, "reasons": json.loads(c["reasons"] or "[]")} for c in counts]}
 
     def report_inventory(self) -> list[dict]:
         return [{"name": name, "filename": f"{name}.csv", "content_type": "text/csv"} for name in reports.REPORTS] + [
@@ -381,6 +452,10 @@ class Dashboard:
                     rows = reports.load_rows(db, details=False)
             except sqlite3.OperationalError:
                 pass  # the file exists but nothing is written yet
+        try:
+            out["session_comparison"] = json.loads((run_dir / "sessions.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            out["session_comparison"] = None  # the replay was run without it, or hasn't got there yet
         samples = {"ALL": rows}
         split = out.get("out_of_sample_from")
         if split:
@@ -429,6 +504,45 @@ class Dashboard:
             raise ApiError(409, "CONFLICT", "replay jobs are not available")
         return self.jobs
 
+    def _need_scanner(self) -> Scanner:
+        if self.scanner is None:
+            raise ApiError(409, "CONFLICT", "the opportunity scanner is not available")
+        return self.scanner
+
+    def _need_pipelines(self) -> PipelineJob:
+        if self.pipelines is None:
+            raise ApiError(409, "CONFLICT", "scanners are not available")
+        return self.pipelines
+
+    def _scanning(self) -> bool:
+        return any(job and job.running() for job in (self.scanner, self.pipelines))
+
+    def start_scan(self, job: Scanner | PipelineJob, body: dict) -> dict:
+        if self._running_replay():  # all of them download from Kite
+            raise ApiError(409, "CONFLICT", "a replay is running; scan when it has finished")
+        if self._scanning():
+            raise ApiError(409, "CONFLICT", "another scan is running; try again when it has finished")
+        return job.start(body)
+
+    def scanner_command(self, table: str, action: str, body: dict) -> dict:
+        """Saves or deletes a scanner or a pipeline; the answer is the new state."""
+        jobs = self._need_pipelines()
+        calls = {("scanners", "save"): jobs.store.save_scanner, ("pipelines", "save"): jobs.store.save_pipeline,
+                 ("scanners", "delete"): lambda b: jobs.store.delete_scanner(b.get("id")),
+                 ("pipelines", "delete"): lambda b: jobs.store.delete_pipeline(b.get("id"))}
+        if (table, action) not in calls:
+            raise not_found()
+        try:
+            saved = calls[table, action](body)
+        except KeyError:
+            raise not_found("it no longer exists; reload the page") from None
+        return {**jobs.state(), "saved": saved}
+
+    def start_replay(self, body: dict) -> dict:
+        if self._scanning():
+            raise ApiError(409, "CONFLICT", "a scan is running; try again when it has finished")
+        return self._need_jobs().start(body)
+
     # --------------------------------------------------------------- routing
     def get(self, path: list[str], q: dict) -> tuple[object, int]:
         match path:
@@ -448,6 +562,12 @@ class Dashboard:
                 return self.trade_page(q), 200
             case ["trades" | "trade", trade_id]:
                 return self.trade(trade_id, q), 200
+            case ["setups"]:
+                return self.setups(q), 200
+            case ["opportunity"]:
+                return self._need_scanner().state(), 200
+            case ["scanners"]:
+                return self._need_pipelines().state(), 200
             case ["reports"]:
                 return {"items": self.report_inventory()}, 200
             case ["replays"]:
@@ -463,7 +583,13 @@ class Dashboard:
             case ["watchlist", action]:
                 return self.watchlist_command(action, body), 200
             case ["replay"]:
-                return self._need_jobs().start(body), 202
+                return self.start_replay(body), 202
+            case ["opportunity"]:
+                return self.start_scan(self._need_scanner(), body), 202
+            case ["pipelines", "run"]:
+                return self.start_scan(self._need_pipelines(), body), 202
+            case ["scanners" | "pipelines" as table, action]:
+                return self.scanner_command(table, action, body), 200
             case ["replays", run_id, "cancel"]:
                 self._run_dir(run_id)
                 return self._need_jobs().cancel(run_id), 200
@@ -514,7 +640,9 @@ class Dashboard:
                     return  # the browser went away
                 except ApiError as exc:
                     status, code, message = exc.status, exc.code, str(exc)
-                except replay_runs.JobConflict as exc:
+                except StoreError as exc:
+                    status, code, message = 503, "STORE_UNAVAILABLE", str(exc)
+                except (replay_runs.JobConflict, ScanBusy) as exc:
                     status, code, message = 409, "CONFLICT", str(exc)
                 except FutureTimeout:
                     status, code, message = 504, "TIMEOUT", "the trading loop did not answer; the command may still run"

@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { useTrades } from "../api";
+import { useReplays, useTrades } from "../api";
 import { Filters, Select, useSetFilters, type Values } from "../components/Filters";
 import { TradeDrawer, TradeTable } from "../components/Trades";
-import { Empty, Loaded, Panel } from "../components/ui";
+import { Empty, Loaded, Notice, Panel } from "../components/ui";
 import { plural } from "../labels";
 
 const PAGE = 50;
@@ -13,6 +13,7 @@ export function Trades({ params }: { params: Values }) {
   const offset = Number(params.offset) || 0;
   const sort = params.sort || "exit_ts";
   const order = params.order || "desc";
+  const points = useReplays().data?.find((x) => x.id === params.run)?.index_points;
   const trades = useTrades({ ...params, sort, order, limit: PAGE, offset });
   return (
     <>
@@ -23,6 +24,7 @@ export function Trades({ params }: { params: Values }) {
             options={[["REAL", "Paper and live"], ["SHADOW", "Shadow (hypothetical)"]]} />
         )}
       </Filters>
+      {points && <Notice tone="warning">This run followed an index in points, without charges. An index can't be bought, so rupee amounts are points.</Notice>}
       <Loaded query={trades}>{(page) => (
         <Panel title={plural(page.total, "trade")}
           note={page.items.some((t) => t.ambiguous) ? "* One candle touched both the stop and a target; counted against the trade." : undefined}>

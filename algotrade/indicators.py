@@ -45,6 +45,35 @@ class SMA:
         return self._sum / self.n if len(self._q) == self.n else None
 
 
+class RSI:
+    """Wilder's RSI of closes, as in TA-Lib: the first average gain and loss are the mean of the
+    first n changes, then A_t = (A_{t-1}*(n-1) + x_t)/n. Available from candle n+1. Without
+    any movement it is 50."""
+
+    def __init__(self, n: int = 14):
+        self.n = n
+        self._prev: float | None = None
+        self._count = 0
+        self._gain = self._loss = 0.0
+
+    def update(self, close: float) -> float | None:
+        prev, self._prev = self._prev, close
+        if prev is None:
+            return None
+        up, down = max(close - prev, 0.0), max(prev - close, 0.0)
+        self._count += 1
+        if self._count <= self.n:
+            self._gain += up / self.n
+            self._loss += down / self.n
+            if self._count < self.n:
+                return None
+        else:
+            self._gain = (self._gain * (self.n - 1) + up) / self.n
+            self._loss = (self._loss * (self.n - 1) + down) / self.n
+        total = self._gain + self._loss
+        return 100.0 * self._gain / total if total > 0 else 50.0
+
+
 class WilderDMI:
     """ADX, +DI, -DI and ATR with Wilder smoothing."""
 

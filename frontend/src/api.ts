@@ -1,5 +1,5 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import type { Config, LiveState, Performance, ReplayDetail, ReplayRun, Session, TradeDetail, TradePage } from "./types";
+import type { Config, LiveState, OpportunityState, Performance, ReplayDetail, ReplayRun, ScannersState, Session, SetupPage, TradeDetail, TradePage } from "./types";
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number, readonly code: string) {
@@ -83,6 +83,14 @@ export const useTrade = (id: string, run?: string) =>
     queryFn: () => request<TradeDetail>(`/api/trades/${encodeURIComponent(id)}${query({ run })}`),
   });
 
+export const useSetups = (params: Params) =>
+  useQuery({
+    queryKey: ["setups", params],
+    queryFn: () => request<SetupPage>(`/api/setups${query(params)}`),
+    placeholderData: keepPreviousData,
+    refetchInterval: params.run ? false : 10_000,
+  });
+
 export const usePerformance = (params: Params, enabled = true) =>
   useQuery({
     enabled,
@@ -104,6 +112,20 @@ export const useReplay = (id: string) =>
     queryKey: ["replay", id],
     queryFn: () => request<ReplayDetail>(`/api/replays/${encodeURIComponent(id)}`),
     refetchInterval: (q) => (q.state.data && isActive(q.state.data) ? 2_000 : false),
+  });
+
+export const useOpportunity = () =>
+  useQuery({
+    queryKey: ["opportunity"],
+    queryFn: () => request<OpportunityState>("/api/opportunity"),
+    refetchInterval: (q) => (q.state.data?.status === "running" ? 1_000 : 30_000),
+  });
+
+export const useScanners = () =>
+  useQuery({
+    queryKey: ["scanners"],
+    queryFn: () => request<ScannersState>("/api/scanners"),
+    refetchInterval: (q) => (q.state.data?.status === "running" ? 1_000 : 30_000),
   });
 
 export const useReports = () =>

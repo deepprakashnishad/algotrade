@@ -73,6 +73,12 @@ legend { padding: 0 6px; font-weight: 600; font-size: 14px; }
 .columns-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px 32px; }
 .stock-detail, .stock-detail section { display: flex; flex-direction: column; gap: 10px; }
 
+.steps { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.steps li { counter-increment: step; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--line); }
+.steps li:first-child { border-top: 0; }
+.steps li > span:first-child::before { content: counter(step) ". "; color: var(--muted); }
+summary { cursor: pointer; }
+
 .alerts { list-style: none; margin: 0; padding: 0; }
 .alerts li { display: grid; grid-template-columns: 70px 96px minmax(0, 1fr); gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); align-items: start; }
 .alerts li:first-child { border-top: 0; }

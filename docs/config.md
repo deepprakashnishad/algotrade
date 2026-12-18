@@ -26,6 +26,17 @@ The CLI loads `.env` from the directory containing the selected config file befo
 | `square_off_confirm_timeout_s` | 120 | |
 | `holidays` | `[]` | `"YYYY-MM-DD"` list. The app won't run on these or on weekends. |
 
+## `[market_sessions]`
+
+Named parts of the day that a strategy's entries can be limited to; see [market-sessions.md](market-sessions.md).
+
+| Key | Default | |
+|---|---|---|
+| `enabled` | `true` | `false`: no strategy is limited. Trades are still labelled with their session. |
+| `cancel_unfilled_entries` | `true` | cancel an entry order still waiting when its session ends |
+| `timezone` | `"Asia/Kolkata"` | the only accepted value |
+| `sessions.<name>` | opening 09:15–11:00, mid 11:00–12:30, closing 12:30–15:30 | `start` (included) and `end` (excluded). Your own list replaces all the default ones. |
+
 ## `[risk]`
 
 See [risk.md](risk.md). Built-in defaults: `max_trades_per_day` 5, `max_daily_loss` 2000, `max_open_positions` 1, `cooldown_seconds` 300, `square_off_on_daily_loss` true, `max_order_value` 200000, `stale_tick_seconds` 10, `max_total_exposure` 500000, `max_aggregate_risk` 5000. The example config sets values suited to 1-share multi-stock testing (20 / 500 / 5 / 60 / … / 50000 / 200).
@@ -66,7 +77,11 @@ class = "algotrade.strategies.mtf_adx:MtfAdxPullbackStrategy"
 ...
 ```
 
-Other strategies: [adding-a-strategy.md](adding-a-strategy.md). All share one journal: `<data_dir>/strategy.sqlite`, or MTF_ADX_PULLBACK's `db_path` if set.
+`replay_only = true` beside `name` keeps an entry out of `run`: no data, no signals, no orders, not even on paper. It can still be replayed, from the Replay page or the command line.
+
+`allowed_sessions = ["opening", "closing"]` beside `name` limits new entries to those [market sessions](market-sessions.md). Missing means all, `[]` means none. A list covers scalping and intraday; for swing or long-term write `{ swing = ["opening"] }`.
+
+Other strategies: [traffic-light.md](traffic-light.md), [trend-pullback.md](trend-pullback.md), and your own in [adding-a-strategy.md](adding-a-strategy.md). All share one journal: `<data_dir>/strategy.sqlite`, or MTF_ADX_PULLBACK's `db_path` if set.
 
 ### Profiles and candles (any strategy)
 

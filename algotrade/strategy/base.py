@@ -13,7 +13,7 @@ from ..marketdata.store import MarketDataStore
 from ..models import MIS, Candle, Direction, Instrument, Tick
 from ..codec import saved
 from ..timeframes import Timeframe, TradingProfile, parse_profile
-from .options import EquityExecution, ExecutionSpec
+from .options import EquityExecution, ExecutionSpec, OptionExecution
 from .stops import StopSpec, Target
 
 
@@ -35,6 +35,9 @@ class Signal:
     max_price: float | None = None  # reject/cap the entry beyond this price (max entry slippage)
     limit_price: float | None = None  # passive limit entry at this price (e.g. a retest)
     entry_timeout_s: float | None = None  # overrides execution.entry_timeout_s
+    # Replay only: a limit entry counts as filled when the bar trades this many ticks beyond it.
+    # 0: touching it is enough. With real ticks the broker, paper or not, decides.
+    limit_through_ticks: int = 0
     product: str = MIS  # MIS: squared off today. CNC: may be held overnight.
     meta: dict = field(default_factory=dict, compare=False, hash=False)
 
@@ -80,6 +83,10 @@ class ExecutionPort(Protocol):
 
     def data_fresh(self, token: int) -> tuple[bool, str]:
         """Is the feed connected and is this instrument's data fresh?"""
+
+    def select_option(self, token: int, direction: Direction, spec: OptionExecution) -> Instrument: ...
+
+    def watch(self, instrument: Instrument, timeframes: tuple[int, ...]) -> None: ...
 
 
 class StrategyContext:
@@ -129,6 +136,15 @@ class StrategyContext:
     def data_fresh(self, token: int) -> tuple[bool, str]:
         return self._port.data_fresh(token)
 
+    def select_option(self, token: int, direction: Direction, spec: OptionExecution) -> Instrument:
+        """The contract a signal on ``token`` would buy now. Raises ``NoContract``."""
+        return self._port.select_option(token, direction, spec)
+
+    def watch(self, instrument: Instrument, timeframes: tuple[int, ...]) -> None:
+        """Subscribe to another instrument, such as a chosen option. Its first candle is
+        incomplete. To receive its candles and ticks, add its token to ``self.tokens``."""
+        self._port.watch(instrument, timeframes)
+
     def last_tick(self, token: int) -> Tick | None:
         return self._store.ticks.get(token)
 
@@ -143,7 +159,8 @@ class StrategyContext:
     def signal(self, token: int, direction: Direction, stop: StopSpec, target: Target | None = None,
                execution: ExecutionSpec | None = None, quantity: int | None = None, reason: str = "",
                candle: Candle | None = None, max_price: float | None = None, limit_price: float | None = None,
-               entry_timeout_s: float | None = None, key_anchor: datetime | None = None, **meta) -> Signal:
+               entry_timeout_s: float | None = None, key_anchor: datetime | None = None,
+               limit_through_ticks: int = 0, **meta) -> Signal:
         return Signal(
             strategy=self._strategy.name,
             token=token,
@@ -160,6 +177,7 @@ class StrategyContext:
             max_price=max_price,
             limit_price=limit_price,
             entry_timeout_s=entry_timeout_s,
+            limit_through_ticks=limit_through_ticks,
             product=self._strategy.product,
             meta=meta,
         )
@@ -183,6 +201,9 @@ class Strategy(ABC):
     - ``shared_params``: parameters that must be the same on every profile.
     - The profile also decides whether positions may be held overnight.
     - ``timeframes``: the resulting candle lengths in minutes.
+    - ``choose_timeframes``: override it when parameters decide which candles are used.
+    - ``replay_bar``: longest bar, in minutes, that may drive a replay. None: the
+      execution candle.
     - ``tick_based``: set True to receive ``on_tick`` for every tick on ``tokens``.
     - ``windows``: list of (start, end) times when this strategy may emit entries.
       The global session window still applies on top. Default: the profile's
@@ -197,6 +218,18 @@ class Strategy(ABC):
     journal_id: str = ""  # name in the journal; default: the name in the config
     own_journal: bool = False  # True: writes its own journal rows and has its own replay
     default_execution: ExecutionSpec = EquityExecution()
+    replay_bar: int | None = None
+    single_timeframe: bool = False  # the config may set ``timeframe``; always so with one role
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        if len(cls.roles) == 1:
+            cls.single_timeframe = True
+
+    @classmethod
+    def choose_timeframes(cls, profile: TradingProfile, params: dict, timeframe: str | None) -> dict[str, Timeframe]:
+        """The candle for each role."""
+        return profile.timeframes_for(cls.roles, timeframe)
 
     def __init__(self, name: str, tokens: list[int], params: dict | None = None,
                  windows: list[tuple[time, time]] | None = None):
@@ -209,8 +242,8 @@ class Strategy(ABC):
         self.profile: TradingProfile | None = parse_profile(chosen) if isinstance(chosen, (str, dict)) else chosen
         self.role_timeframes: dict[str, Timeframe] = {}
         if self.roles:
-            self.role_timeframes = self.profile.validate().timeframes_for(self.roles, timeframe)
-            self.timeframes = tuple(sorted(tf.minutes for tf in self.role_timeframes.values()))
+            self.role_timeframes = self.choose_timeframes(self.profile.validate(), self.params, timeframe)
+            self.timeframes = tuple(sorted({tf.minutes for tf in self.role_timeframes.values()}))
             windows = windows or [(time.fromisoformat(self.profile.first_entry),
                                    time.fromisoformat(self.profile.last_entry))]
         self.windows = windows or []
@@ -232,6 +265,24 @@ class Strategy(ABC):
         """Completed candles of history to load per role."""
         return {role: 250 for role in cls.roles}
 
+    @classmethod
+    def longest_replay_bar(cls, profile: TradingProfile) -> int | None:
+        """``replay_bar`` on one profile."""
+        return cls.replay_bar
+
+    @classmethod
+    def research_variants(cls, sessions: list[str]) -> dict[str, dict]:
+        """Versions of the strategy to compare in a replay (``--variants``): id -> ``description``,
+        ``params`` laid over the config's, and optionally ``allowed_sessions``."""
+        return {}
+
+    @classmethod
+    def research_report(cls, runs: dict, folders: dict, market: dict, out) -> str:
+        """Writes the comparison of the replayed variants into ``out``; returns it as text.
+        ``runs``: id -> ReplayResult. ``folders``: id -> folder with its replay.sqlite.
+        ``market``: the candles and settings of the replay (see ``__main__``)."""
+        return ""
+
     def in_window(self, t: time) -> bool:
         return not self.windows or any(a <= t < b for a, b in self.windows)
 
@@ -246,6 +297,11 @@ class Strategy(ABC):
 
     def on_tick(self, ctx: StrategyContext, tick: Tick) -> SignalOut:
         return None
+
+    def breakout_levels(self, ctx: StrategyContext, token: int) -> tuple[float | None, float | None]:
+        """Replay only: the prices above and below at which ``on_tick`` would act now. The
+        replay sees a bar, not its ticks; it calls ``on_tick`` at the level the bar reached."""
+        return None, None
 
     def on_position_closed(self, ctx: StrategyContext, token: int, net_pnl: float, reason: str,
                            record=None) -> None:
@@ -268,6 +324,17 @@ class Strategy(ABC):
 
     def snapshot(self, ctx: StrategyContext) -> dict:
         """State for the dashboard (called on the event loop thread)."""
+        need = self.history_candles(self.params)
+        watched = []
+        for token in self.tokens:
+            candles = {}
+            for role in self.role_timeframes:
+                done = ctx.candles(token, role)
+                candles[role] = {"count": len(done), "need": need.get(role, 0),
+                                 "start": done[-1].start.isoformat(timespec="minutes") if done else None,
+                                 "close": done[-1].close if done else None}
+            watched.append({"token": token, "symbol": ctx.instrument(token).tradingsymbol, "ltp": ctx.ltp(token),
+                            "candles": candles, "in_position": ctx.has_position(token)})
         return {"strategy": self.name, "profile": self.profile.name if self.profile else "",
                 "timeframes": {role: str(tf) for role, tf in self.role_timeframes.items()},
-                "monitored": len(self.tokens), "active_setups": 0, "stocks": [], "shadow": {}}
+                "monitored": len(self.tokens), "active_setups": 0, "stocks": [], "shadow": {}, "watched": watched}

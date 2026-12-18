@@ -3,8 +3,9 @@ import { useLive, usePerformance, useSession, useTrades } from "../api";
 import { AlertList } from "../components/AlertList";
 import { LineChart } from "../components/charts";
 import { Tiles } from "../components/Results";
+import { PositionTable } from "../components/Positions";
 import { TradeDrawer, TradeTable } from "../components/Trades";
-import { Badge, Empty, Loaded, Notice, Panel, SampleWarning, Stat } from "../components/ui";
+import { Empty, Loaded, Notice, Panel, SampleWarning, Stat } from "../components/ui";
 import { dateTime, num, rupees, tone, words } from "../format";
 import { href } from "../router";
 import type { LiveState, Stock } from "../types";
@@ -69,37 +70,22 @@ const Today = ({ state: s }: { state: LiveState }) => (
       <Stat label="Closed P&L" value={rupees(s.realized_net)} tone={tone(s.realized_net)} hint="after charges" />
       <Stat label="Open P&L" value={rupees(s.unrealized)} tone={tone(s.unrealized)} />
       <Stat label="Trades" value={s.trades_today ?? 0} />
-      <Stat label="Open positions" value={s.open_positions?.length ?? 0} />
+      <Stat label="Open positions" value={s.positions?.length ?? 0} />
       <Stat label="Setups being watched" value={Object.values(s.strategies ?? {}).reduce((n, x) => n + (x.active_setups ?? 0), 0)} />
     </dl>
   </Panel>
 );
 
 function Positions({ state: s }: { state: LiveState }) {
-  const stocks = stocksOf(s);
-  const rows = s.open_positions ?? [];
   return (
-    <Panel title="Open positions">
-      {rows.length === 0 ? <Empty>None.</Empty> : (
-        <div className="table-wrap" tabIndex={0} role="region" aria-label="Open positions">
-          <table>
-            <thead><tr><th>Stock</th><th className="n">Qty</th><th className="n">Entry</th><th className="n">Last price</th><th className="n">Stop</th><th>State</th></tr></thead>
-            <tbody>{rows.map(([pid, symbol, qty, state]) => {
-              const stock = stocks.find(([, k]) => k.symbol === symbol && k.position)?.[1];
-              return (
-                <tr key={pid}><td>{symbol}</td><td className="n">{qty}</td><td className="n">{num(stock?.position?.entry_price)}</td>
-                  <td className="n">{num(stock?.ltp)}</td><td className="n">{num(stock?.position?.stop)}</td><td><Badge>{words(state)}</Badge></td></tr>
-              );
-            })}</tbody>
-          </table>
-        </div>
-      )}
+    <Panel title="Open positions" note={s.positions?.length ? "P&L counts from the entry, after estimated charges" : undefined}>
+      {s.positions?.length ? <PositionTable positions={s.positions} /> : <Empty>None.</Empty>}
     </Panel>
   );
 }
 
 function Setups({ state: s }: { state: LiveState }) {
-  const rows = stocksOf(s).filter(([, k]) => k.setup);
+  const rows = stocksOf(s).filter(([, k]) => k.setup && k.phase === "SETUP"); // an open trade keeps its setup
   return (
     <Panel title="Setups being watched" note="Waiting for the price to pass the trigger" actions={<a href={href("live")}>All stocks</a>}>
       {rows.length === 0 ? <Empty>None right now.</Empty> : (

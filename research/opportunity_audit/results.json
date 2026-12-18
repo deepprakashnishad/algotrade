@@ -1,0 +1,56 @@
+{
+ "recheck_worst": 1.1102230246251565e-16,
+ "constants": {
+  "09:45": {
+   "atr": 0.3703916286098087,
+   "expected_median": 0.7544255165815927,
+   "usual_median": 0.7807321502667609,
+   "atr_median": 0.7589205904200138
+  },
+  "11:15": {
+   "atr": 0.28584460661771643,
+   "expected_median": 0.7274209918694079,
+   "usual_median": 0.7546571194130045,
+   "atr_median": 0.7351072236066806
+  },
+  "13:15": {
+   "atr": 0.1934512434223438,
+   "expected_median": 0.6901836254478663,
+   "usual_median": 0.7256032694127819,
+   "atr_median": 0.7037840671466739
+  }
+ },
+ "kept": false,
+ "checks": [
+  [
+   "1. Probability: Brier score better than the base rate, groups within 3 points",
+   false,
+   "improvement +0.00167, lower end +0.00140; largest miss 3.4 points"
+  ],
+  [
+   "2. Ranking, normalised: first 10 above average and correlation above both baselines",
+   false,
+   "first 10 +0.240 (+0.219 to +0.260); against atr/usual -0.044 (-0.050 to -0.037); against usual +0.241 (+0.235 to +0.247)"
+  ],
+  [
+   "3. Ranking, absolute: correlation above both baselines",
+   true,
+   "against atr +0.008 (+0.004 to +0.011); against usual +0.021 (+0.020 to +0.023)"
+  ],
+  [
+   "4. Size: like-for-like error below both baselines",
+   true,
+   "against atr +0.002 (+0.000 to +0.004); against usual +0.005 (+0.004 to +0.006)"
+  ],
+  [
+   "5. Consistency: times, years, market volatility",
+   false,
+   "years better (of 6): 0, 4, 4"
+  ],
+  [
+   "Same signs on the studied stocks",
+   false,
+   ""
+  ]
+ ]
+}

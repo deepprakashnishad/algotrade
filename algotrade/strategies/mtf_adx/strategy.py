@@ -16,6 +16,7 @@ from pathlib import Path
 from ...clock import at
 from ...config import ChargesConfig
 from ...indicators import IndicatorSeries, Snapshot
+from ...market_sessions import NO_GATE
 from ...models import Candle, Instrument, Tick
 from ...timeframes import DAY_MIN, ROLE_NAMES
 from ...strategy.base import Strategy, StrategyContext
@@ -136,7 +137,8 @@ class MtfAdxPullbackStrategy(Strategy):
         if run_mode == "live" and not self.profile.live_enabled:
             raise ValueError(f"profile {self.profile.name} live execution is disabled")
         path = self.db_path or str(Path(self.runtime.get("data_dir", "./data")) / "strategy.sqlite")
-        self.db = StrategyDB(path, run_mode)
+        gate = self.runtime.get("entry_gate") or NO_GATE  # real entries are checked by the execution engine
+        self.db = StrategyDB(path, run_mode, gate.sessions)
         self.view = _View(self, ctx)
         for tok in self.tokens:
             self._rebuild(ctx, tok)
@@ -153,7 +155,8 @@ class MtfAdxPullbackStrategy(Strategy):
                                   profile=profile_name, timeframes=role_timeframes, overnight=self.overnight)
         self.runners = [self.real]
         for v in self.shadow_cfg:
-            book = VirtualBook(self.view.charges, self.p.virtual_slippage_ticks, on_closed=lambda t, i: None)
+            book = VirtualBook(self.view.charges, self.p.virtual_slippage_ticks, on_closed=lambda t, i: None,
+                               gate=gate)
             self.runners.append(VariantRunner(v, self.p, book, self.db, run_mode, real=False,
                                               strategy_id=STRATEGY_ID, version=STRATEGY_VERSION,
                                               profile=profile_name, timeframes=role_timeframes,

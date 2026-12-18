@@ -21,6 +21,7 @@ Implemented in `algotrade/indicators.py`, with no third-party dependency. Every 
 | +DI / −DI | 100 × smoothed ±DM / smoothed TR |
 | DX | 100 × abs(+DI − −DI) / (+DI + −DI) |
 | ADX | The first value is the mean of the first n DX values. After that it uses Wilder smoothing: ADX = (ADX × (n−1) + DX)/n. |
+| RSI(n) | 100 × average gain / (average gain + average loss). The first averages are the means of n changes, then Wilder smoothing. 50 if nothing moved. Only Trend Pullback uses it. |
 | ATR(14) | Wilder ATR, matching TA-Lib's convention. |
 | Session VWAP | Σ(typical price × volume) / Σ volume, where typical price = (H+L+C)/3. Resets each trading day. Volume is the per-candle traded volume, derived from Kite's cumulative day volume. |
 | Volume SMA(20) | SMA of per-candle volume |

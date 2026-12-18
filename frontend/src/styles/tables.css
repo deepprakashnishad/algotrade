@@ -7,6 +7,7 @@ tbody tr:last-child > td { border-bottom: 0; }
 .n { text-align: right; white-space: nowrap; }
 th.n, td.n { padding-left: 8px; }
 .n + th:not(.n), .n + td:not(.n) { padding-left: 16px; }
+.c { text-align: center; }
 .nowrap { white-space: nowrap; }
 tr.open > td { background: var(--raised); }
 tr.detail > td { padding: 14px 12px 18px; white-space: normal; }
@@ -14,3 +15,11 @@ tr.detail > td { padding: 14px 12px 18px; white-space: normal; }
 .sort:hover:not(:disabled) { background: none; color: var(--ink); text-decoration: underline; }
 th[aria-sort] { color: var(--ink); }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.table-wrap.sticky { max-height: 70vh; overflow-y: auto; }
+.table-wrap.sticky thead th { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+table.compact th, table.compact td { padding: 6px 10px 6px 0; }
+table.compact th.n, table.compact td.n { padding-left: 6px; }
+table.consolidation td.why { min-width: 220px; }
+table.consolidation td.signal { padding: 6px 8px; white-space: nowrap; font-weight: 500; }
+table.consolidation td.signal.up { background: var(--good-bg); color: var(--gain); }
+table.consolidation td.signal.down { background: var(--bad-bg); color: var(--loss); }

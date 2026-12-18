@@ -3,6 +3,7 @@ import { useConfig, useTrade } from "../api";
 import { clock, dateTime, duration, num, r, rupees, signed, tone, words } from "../format";
 import { condition, FILTER, filterPassed, isHypothetical, strategyName, timeframe } from "../labels";
 import type { Trade, TradeDetail } from "../types";
+import { SetupView } from "./Setups";
 import { Badge, Check, Loaded, ModeBadge, Notice, Stat } from "./ui";
 
 const COLUMNS: [key: string, title: string, numeric?: boolean][] = [
@@ -99,8 +100,8 @@ function Detail({ trade: t }: { trade: TradeDetail }) {
       )}
       <dl className="stats">
         <Stat label="Net P&L" value={rupees(t.net_pnl)} tone={tone(t.net_pnl)} hint={`${rupees(t.gross_pnl)} before ₹${num(t.charges)} charges`} />
-        <Stat label="Entry" value={num(t.entry_price)} hint={dateTime(t.entry_ts)} />
-        <Stat label="Exit" value={num(t.exit_price)} hint={dateTime(t.exit_ts)} />
+        <Stat label="Entry" value={num(t.entry_price)} hint={`${dateTime(t.entry_ts)}${t.entry_session ? `, ${t.entry_session}` : ""}`} />
+        <Stat label="Exit" value={num(t.exit_price)} hint={`${dateTime(t.exit_ts)}${t.exit_session ? `, ${t.exit_session}` : ""}`} />
         <Stat label="Quantity" value={t.qty} />
         <Stat label="First stop" value={num(t.initial_stop)} hint={t.initial_risk === null ? undefined : `risk ₹${num(t.initial_risk)} a share`} />
         <Stat label="Last stop" value={num(t.final_stop)} />
@@ -110,6 +111,8 @@ function Detail({ trade: t }: { trade: TradeDetail }) {
         <Stat label="Exit reason" value={words(t.exit_reason)} />
         <Stat label="Entry slippage" value={num(t.entry_slippage)} hint={`exit ${num(t.exit_slippage)}`} />
       </dl>
+
+      {t.setup && <SetupView setup={t.setup.details} facts={false} />}
 
       {conditions.length > 0 && (
         <section><h3>Conditions at entry</h3>

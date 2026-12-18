@@ -26,14 +26,15 @@ from .execution.paper import PaperBroker
 from .journal import StrategyDB, trade_row
 from .marketdata.health import FeedHealth, FeedState
 from .marketdata.kite_feed import HISTORY_TIMEFRAMES, history_days
+from .market_sessions import BLOCKED, EntryGate
 from .marketdata.store import MarketDataStore
 from .models import CNC, MIS, BrokerPosition, Instrument, Tick
 from .risk.manager import RiskManager
 from .risk.squareoff import Phase, SquareOffManager
 from .risk.store import RiskStore
 from .strategy.engine import StrategyEngine, load_strategy_class
-from .strategy.instances import instances
-from .strategy.options import OptionChain
+from .strategy.instances import instances, strategy_id
+from .strategy.options import NoContract, OptionChain
 from .strategy.stops import PriceRef
 from .timeframes import DAY_MIN
 
@@ -84,7 +85,7 @@ class TradingApp:
                  journal: StrategyDB | None = None):
         self.cfg = cfg
         self.journal = journal  # trades of strategies that don't write their own rows
-        self._strategy_ids: dict[str, str] = {}  # instance name -> name in the config
+        self._strategy_ids: dict[str, str] = {}  # instance name -> name in the journal
         self.clock = clock
         self.store = store
         self.broker = broker
@@ -96,6 +97,8 @@ class TradingApp:
         self._subscribe_feed = subscribe or (lambda tokens: None)
         self.engine = ExecutionEngine(cfg, store, broker, risk, clock, alerter, chain, instrument_cfg,
                                       subscribe=self._subscribe, on_closed=self._on_closed)
+        self.engine.on_rejected = self._on_rejected
+        self.market_sessions = cfg.sessions()
         self.strategies = StrategyEngine(store, clock, self._port(), self.engine.on_signal, alerter)
         self.squareoff = SquareOffManager(self.engine, broker, risk, cfg.session, clock, alerter)
         self.events: queue.Queue = queue.Queue()
@@ -111,13 +114,16 @@ class TradingApp:
         self._orders_expired = None  # day on which the paper broker's day orders were cancelled
         self._shared: dict = {}  # state shared by strategy instances (see add_strategy)
 
-    def add_strategy(self, strategy, strategy_id: str | None = None) -> None:
-        self._strategy_ids[strategy.name] = strategy_id or strategy.name
+    def add_strategy(self, strategy, journal_name: str | None = None, gate: EntryGate | None = None) -> None:
+        """``gate``: the market sessions it may open positions in; default: all."""
+        gate = gate or self.market_sessions.gate(None)
+        self.engine.gates[strategy.name] = gate
+        self._strategy_ids[strategy.name] = journal_name or strategy.name
         s = self.cfg.session
         strategy.configure_runtime({
             "run_mode": self.cfg.mode, "data_dir": self.cfg.data_dir, "charges": self.cfg.charges,
             "session_open": s.market_open.strftime("%H:%M"), "square_off": s.square_off,
-            "last_entry": s.last_entry, "shared": self._shared,
+            "last_entry": s.last_entry, "shared": self._shared, "journal": self.journal, "entry_gate": gate,
         })
         self.strategies.add(strategy)
 
@@ -138,6 +144,17 @@ class TradingApp:
                 pos, reason = eng.submit(signal)
                 return pos is not None, reason
 
+            def select_option(self, token, direction, spec):
+                inst, icfg, price = app.store.instruments[token], eng.instrument_cfg.get(token), app.store.ltp(token)
+                if eng.chain is None or icfg is None or not icfg.options_name or price is None:
+                    raise NoContract(f"options not configured for {inst.tradingsymbol}")
+                return eng.chain.select(icfg.options_name, price, direction, spec, app.clock.now().date(),
+                                        icfg.strike_step)
+
+            def watch(self, instrument, timeframes):
+                app._subscribe(instrument)
+                app.store.add_instrument(instrument, timeframes)
+
             def data_fresh(self, token):
                 return app.store.health.entries_allowed([token], app.clock.monotonic_ns())
 
@@ -157,6 +174,15 @@ class TradingApp:
         else:
             self._journal(pos, rec)
             self.strategies.notify_closed(pos.strategy, pos.underlying.token, rec.net_pnl, pos.exit_reason, rec)
+
+    def _on_rejected(self, sig, reason: str) -> None:
+        if self.journal is None or not reason.startswith(BLOCKED):
+            return
+        s, inst = self.strategies.get(sig.strategy), self.store.instruments.get(sig.token)
+        self.journal.record_rejected_signal(
+            strategy=sig.strategy, profile=s.profile.name if s and s.profile else "", token=sig.token,
+            symbol=inst.tradingsymbol if inst else str(sig.token), ts=self.clock.now(), signal_ts=sig.ts,
+            direction=sig.direction.name, price=self.store.ltp(sig.token), reason=reason)
 
     def _journal(self, pos: ManagedPosition, rec) -> None:
         s = self.strategies.get(pos.strategy)
@@ -449,6 +475,7 @@ class TradingApp:
     def snapshot(self) -> dict:
         snap = self.status()
         snap["strategies"] = self.strategies.snapshots()
+        snap["positions"] = self.engine.position_rows()
         snap["alerts"] = [{"level": a.level.value, "title": a.title, "detail": a.detail,
                            "at": a.at.isoformat(timespec="seconds") if a.at else None} for a in self.recent_alerts]
         return snap
@@ -536,9 +563,12 @@ class StrategyPlan:
 
 
 def plan_strategies(cfg: AppConfig) -> list[StrategyPlan]:
-    """Every strategy instance the config asks for, checked before anything starts."""
+    """Every strategy instance that will trade, checked before anything starts. Entries with
+    ``replay_only = true`` are left out: they get no data, no signals and no orders."""
     plans = []
     for sc in cfg.strategies:
+        if sc.get("replay_only"):
+            continue
         klass = load_strategy_class(sc["class"])
         try:
             plan = StrategyPlan(sc, klass, instances(sc, klass, cfg.trading_profiles))
@@ -625,7 +655,7 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
     feed_ref: dict = {}
     app = TradingApp(cfg, clock, store, broker, risk, alerter, chain,
                      subscribe=lambda toks: feed_ref["f"].subscribe(toks),
-                     journal=StrategyDB(journal_path(cfg), cfg.mode))
+                     journal=StrategyDB(journal_path(cfg), cfg.mode, cfg.sessions()))
     feed = KiteFeed(api_key, access_token, clock, app.post_ticks, app.post_feed_state,
                     broker.on_kite_order_update if isinstance(broker, KiteBroker) else None)
     feed_ref["f"] = feed
@@ -655,7 +685,8 @@ def build_kite_app(cfg: AppConfig) -> tuple[TradingApp, object]:
         tokens = [sym_to_token[s] for s in strategy_symbols(cfg, sc)]
         windows = [(dtime.fromisoformat(a), dtime.fromisoformat(b)) for a, b in sc.get("windows", [])]
         for inst in plan.instances:
-            app.add_strategy(plan.klass(inst.name, tokens, inst.params, windows), sc["name"])
+            app.add_strategy(plan.klass(inst.name, tokens, inst.params, windows), strategy_id(sc, plan.klass),
+                             app.market_sessions.gate(app.market_sessions.allowed(sc, inst.profile)))
 
     # Dashboard watchlist controls (run on the event loop thread)
     def add_symbol(symbol: str) -> dict:
