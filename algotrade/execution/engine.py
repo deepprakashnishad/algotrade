@@ -393,6 +393,8 @@ class ExecutionEngine:
         # ---- build + validate the order ----
         if sig.max_price is not None and (t_ltp - sig.max_price) * side.sign > 1e-9:
             raise SignalRejected(f"price {t_ltp} already beyond max entry price {sig.max_price}")
+        if sig.min_price is not None and (sig.min_price - t_ltp) * side.sign > 1e-9:
+            raise SignalRejected(f"price {t_ltp} short of min entry price {sig.min_price}")
         tag = self._tag(sig.strategy)
         if sig.limit_price is not None:
             req = OrderRequest(traded, side, qty, OrderType.LIMIT,

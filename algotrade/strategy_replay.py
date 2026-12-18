@@ -289,6 +289,8 @@ class VirtualPort:
             return "the stop or target is on the wrong side of the price"
         if sig.max_price is not None and (price - sig.max_price) * side.sign > 1e-9:
             return "price beyond max entry price"
+        if sig.min_price is not None and (sig.min_price - price) * side.sign > 1e-9:
+            return "price short of min entry price"
         timeout = timedelta(seconds=sig.entry_timeout_s or self.cfg.execution.entry_timeout_s)
         self._n += 1
         qty = (sig.quantity or self.quantity.get(inst.key, 1)) * inst.lot_size
@@ -296,9 +298,10 @@ class VirtualPort:
                  tracker if sig.stop.ref is PriceRef.UNDERLYING else None)
         self.pos[sig.token] = p
         if self.tick_token == sig.token and (sig.limit_price is None or self._reaches(p, price)):
-            if not self._fill(p, price):
+            why = self._fill(p, price)
+            if why:
                 del self.pos[sig.token]
-                return "price beyond max entry price"
+                return why
         return ""
 
     # ---- fills ---------------------------------------------------------------
@@ -312,20 +315,23 @@ class VirtualPort:
         beyond = p.sig.limit_through_ticks * p.inst.tick_size
         return (price - p.sig.limit_price) * p.sign <= -beyond + (1e-9 if beyond else 0.0)
 
-    def _fill(self, p: _Pos, price: float) -> bool:
+    def _fill(self, p: _Pos, price: float) -> str:
+        """Fills ``p`` at ``price``; the reason it can't, or ''."""
         sig = p.sig
         px = round_to_tick(price, p.inst.tick_size) if sig.limit_price is not None else self._slipped(p, price, p.side)
         if sig.max_price is not None and (px - sig.max_price) * p.sign > 1e-9:
-            return False
+            return "order not filled: price beyond max entry price"
+        if sig.min_price is not None and (sig.min_price - px) * p.sign > 1e-9:
+            return "order not filled: price short of min entry price"
         p.state, p.entry, p.entry_ts, p.high, p.low = "OPEN", px, self.clock.now(), px, px
         if p.tracker is None:
             try:
                 p.tracker = StopTracker(sig.stop, px, p.sign, sig.target)
             except InvalidStop:
                 self._exit(p, price, "INVALID_RISK_AT_FILL")
-                return True
+                return ""
         p.initial_stop = p.tracker.stop
-        return True
+        return ""
 
     def _unfilled(self, p: _Pos, why: str = "order not filled") -> None:
         self.pos.pop(p.sig.token, None)
@@ -375,8 +381,9 @@ class VirtualPort:
                 return self._unfilled(p, f"{ended}, order cancelled")
             if limit is not None and not self._reaches(p, price):
                 return  # waits for the limit
-            if not self._fill(p, price):
-                return self._unfilled(p)
+            why = self._fill(p, price)
+            if why:
+                return self._unfilled(p, why)
         self._check_price(token, price)
 
     def _check_price(self, token: int, price: float) -> None:

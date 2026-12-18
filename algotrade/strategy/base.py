@@ -33,6 +33,9 @@ class Signal:
     created_ns: int = 0  # monotonic, for latency
     trigger_ns: int = 0  # when the triggering tick/candle arrived
     max_price: float | None = None  # reject/cap the entry beyond this price (max entry slippage)
+    # reject the entry on the near side of this price, towards the stop: a buy below it, a sell above it,
+    # for a strategy whose risk must not fall under a minimum after a gap
+    min_price: float | None = None
     limit_price: float | None = None  # passive limit entry at this price (e.g. a retest)
     entry_timeout_s: float | None = None  # overrides execution.entry_timeout_s
     # Replay only: a limit entry counts as filled when the bar trades this many ticks beyond it.
@@ -159,6 +162,7 @@ class StrategyContext:
     def signal(self, token: int, direction: Direction, stop: StopSpec, target: Target | None = None,
                execution: ExecutionSpec | None = None, quantity: int | None = None, reason: str = "",
                candle: Candle | None = None, max_price: float | None = None, limit_price: float | None = None,
+               min_price: float | None = None,
                entry_timeout_s: float | None = None, key_anchor: datetime | None = None,
                limit_through_ticks: int = 0, **meta) -> Signal:
         return Signal(
@@ -175,6 +179,7 @@ class StrategyContext:
             created_ns=self._clock.monotonic_ns(),
             trigger_ns=self.trigger_ns,
             max_price=max_price,
+            min_price=min_price,
             limit_price=limit_price,
             entry_timeout_s=entry_timeout_s,
             limit_through_ticks=limit_through_ticks,

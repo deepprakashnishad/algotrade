@@ -169,7 +169,15 @@ def test_a_limit_entry_waits_for_its_price_then_expires():
 
 def test_no_entry_beyond_the_max_price():
     res = replay({"10:00": buy(max_price=100.5)}, bars({"10:00": (101, 101, 101, 101)}))
-    assert not res.trades and res.rejections == {"order not filled": 1}
+    assert not res.trades and res.rejections == {"order not filled: price beyond max entry price": 1}
+
+
+def test_no_entry_short_of_the_min_price():
+    """A gap towards the stop would leave less risk than the strategy accepts: no entry."""
+    res = replay({"10:00": buy(min_price=99.5)}, bars({"10:00": (99, 99, 99, 99)}))
+    assert not res.trades and res.rejections == {"order not filled: price short of min entry price": 1}
+    ok = replay({"10:00": buy(min_price=99.5)}, bars({"10:00": (100, 100, 100, 100)}))
+    assert len(ok.trades) == 1
 
 
 def test_a_strategy_exit_fills_at_the_next_open():

@@ -198,6 +198,100 @@ watchlist = [
 # rsi_midpoint = 50.0
 # slope_lookback = 3
 
+# ---------------------------------------------------------------------------
+# Consolidation Breakout Continuation, CBC V1 (docs/cbc.md): remove the "# " to use it.
+# Research and replays only: it refuses paper and live, so replay_only must stay true.
+# The scanner is a saved consolidation scanner (Scanners page); this entry may override its
+# timeframe and settings without changing it. Values shown are the defaults.
+# ---------------------------------------------------------------------------
+# [[strategies]]
+# name = "cbc_v1"
+# class = "algotrade.strategies.cbc:CBCStrategy"
+# symbols = ["NSE:RELIANCE"]
+# replay_only = true
+# [strategies.params]
+# profile = "intraday"
+# [strategies.params.scanner]
+# config_ref = "My consolidation"     # saved scanner id or name; or params = { timeframe = "15m", ... }
+# timeframe = "15m"                   # 5m, 15m, 30m, 1h, 4h or 1d; this deployment only
+# overrides = {}                      # other scanner settings, this deployment only
+# [strategies.params.execution]
+# timeframe = "5m"                    # 2m, 5m, 15m, 30m or 1h; not longer than the scanner's
+# atr_period = 14
+# [strategies.params.impulse]
+# min_atr = 1.0
+# [strategies.params.pullback]
+# min_candles = 2
+# max_candles = 6
+# min_retracement = 0.25
+# max_retracement = 0.70
+# volume_contraction = false
+# max_volume_ratio = 1.0
+# range_contraction = false
+# max_range_ratio = 1.0
+# [strategies.params.entry]
+# model = "continuation"              # "immediate" is the baseline
+# lookback = 2
+# max_setup_candles = 48
+# [strategies.params.risk]
+# stop_buffer_atr = 0.10
+# min_stop_atr = 0.25
+# max_stop_atr = 2.0
+# target_rr = 3.0
+# quantity = 1
+# max_holding_candles = 30            # execution candles; leave out for none
+
+# ---------------------------------------------------------------------------
+# Consolidation Liquidity Sweep Reversal, CLSR V1 (docs/clsr.md): remove the "# " to use it.
+# Research and replays only: it refuses paper and live, so replay_only must stay true.
+# Trades the scanner's liquidity sweeps (failed breakdowns long, failed breakouts short).
+# Values shown are the defaults.
+# ---------------------------------------------------------------------------
+# [[strategies]]
+# name = "clsr_v1"
+# class = "algotrade.strategies.clsr:CLSRStrategy"
+# symbols = ["NSE:RELIANCE"]
+# replay_only = true
+# [strategies.params]
+# profile = "intraday"
+# [strategies.params.scanner]
+# config_ref = "My consolidation"     # saved scanner id or name; or params = { timeframe = "1h", ... }
+# timeframe = "1h"                    # 5m, 15m, 30m, 1h, 4h or 1d; this deployment only
+# overrides = {}
+# [strategies.params.execution]
+# timeframe = "5m"                    # 2m, 5m, 15m, 30m or 1h; not longer than the scanner's
+# atr_period = 14
+# [strategies.params.structure]
+# pivot_left = 2
+# pivot_right = 2
+# shift_atr = 0.05
+# lookback_candles = 30
+# [strategies.params.impulse]
+# min_atr = 0.0                       # 0: off
+# [strategies.params.pullback]
+# min_candles = 2
+# max_candles = 6
+# min_retracement = 0.25
+# max_retracement = 0.70
+# volume_contraction = false
+# range_contraction = false
+# [strategies.params.volume]
+# min_dominance = "any"               # moderate or strong; needs the scanner's volume_dominance
+# alignment = "any"                   # aligned or not_conflicting
+# [strategies.params.entry]
+# model = "reversal"                  # "immediate" is the baseline
+# lookback = 2
+# max_setup_candles = 48
+# [strategies.params.risk]
+# stop_model = "local_structure"      # or "sweep_extreme"
+# stop_buffer_atr = 0.10
+# min_stop_atr = 0.25
+# max_stop_atr = 2.0
+# target_rr = 3.0
+# reward_filter = true
+# min_available_rr = 3.0              # leave out to use target_rr
+# quantity = 1
+
 [trading_profiles.scalping]
 trend = "15m"
 pullback = "5m"

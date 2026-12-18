@@ -227,3 +227,16 @@ def test_strategy_can_tighten_but_not_loosen(h):
     assert p.tracker.stop == 2495
     assert not ctx.tighten_stop(RELIANCE.token, 2480)
     assert p.tracker.stop == 2495
+
+
+def test_no_entry_outside_the_min_and_max_price(h):
+    """``min_price`` refuses an entry too near the stop, ``max_price`` one too far, both sides."""
+    for direction, kw in ((B, {"min_price": 2501.0}), (B, {"max_price": 2499.0}),
+                          (S, {"min_price": 2499.0}), (S, {"max_price": 2501.0})):
+        h.tick(RELIANCE, 2500.0)
+        h.signal(RELIANCE.token, direction, FixedStop(points=10), **kw)
+        h.tick(RELIANCE, 2500.0)
+        assert not h.engine.active(), (direction, kw)
+    h.signal(RELIANCE.token, B, FixedStop(points=10), min_price=2499.0, max_price=2501.0)
+    h.tick(RELIANCE, 2500.0)
+    assert len(h.engine.active()) == 1

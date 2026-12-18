@@ -42,6 +42,7 @@ The strategy runs unchanged, and sees only candles that were complete at that mo
 | Both breakout levels in one bar | the one nearer the open comes first |
 | Entry and stop in one bar, entry between open and close | the stop counts, and the trade is marked `ambiguous` |
 | Limit entry | fills at the limit when the bar reaches it and the order is still valid at the end of the bar. With `limit_through_ticks=1` in `ctx.signal`, the bar must trade one tick beyond it. |
+| `max_price` / `min_price` in `ctx.signal` | no fill when the price is beyond `max_price` (farther from the stop) or short of `min_price` (nearer the stop); counted as not filled. Paper trading refuses the same entries. |
 | `ctx.exit` at a candle close | fills at the next bar's open |
 | Stop and target in one bar | the stop counts, and the trade is marked `ambiguous` |
 | Price opens beyond the stop | fills at that open, not at the stop |
